@@ -110,6 +110,7 @@ impl LocalShellState {
         let command = match shell_type {
             ShellType::Bash | ShellType::Zsh => "echo $PATH",
             ShellType::Fish => "env | grep PATH",
+            ShellType::Nushell => "$env.PATH | str join (char esep)",
             ShellType::PowerShell => "echo $Env:PATH",
         };
 
@@ -272,6 +273,14 @@ async fn capture_interactive_shell_env(
         ShellType::Fish => {
             format!("printf '{PATH_CAPTURE_START}%s{PATH_CAPTURE_END}' (string join : $PATH)")
         }
+        ShellType::Nushell => format!(
+            "let path = ($env.PATH? | default []); \
+             let path = if (($path | describe) | str contains \"list\") \
+             {{ $path | str join (char esep) }} else {{ $path | into string }}; \
+             print -n \"{PATH_CAPTURE_START}\"; \
+             print -n $path; \
+             print -n \"{PATH_CAPTURE_END}\""
+        ),
         ShellType::PowerShell => {
             format!("Write-Output \"{PATH_CAPTURE_START}$($env:PATH){PATH_CAPTURE_END}\"")
         }
@@ -301,6 +310,9 @@ async fn capture_interactive_shell_env(
         }
         ShellType::Fish => {
             command.args(["-i", "-l", "-c", command_str.as_str()]);
+        }
+        ShellType::Nushell => {
+            command.args(["--login", "--commands", command_str.as_str()]);
         }
         ShellType::PowerShell => {
             // Note: we intentionally omit `-Login` here. PowerShell 5.1

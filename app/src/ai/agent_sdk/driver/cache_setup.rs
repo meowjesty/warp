@@ -11,6 +11,7 @@ use warp_isolation_platform::IsolationPlatformType;
 use warpui::ModelSpawner;
 
 use super::terminal::TerminalDriver;
+use crate::env_vars::{nushell_env_var_name, nushell_string_literal};
 use crate::terminal::model::session::command_executor::shell_escape_single_quotes;
 use crate::terminal::shell::ShellType;
 
@@ -163,10 +164,17 @@ fn build_export_command(environment: &BTreeMap<String, String>, shell_type: Shel
     environment
         .iter()
         .map(|(name, value)| {
+            if shell_type == ShellType::Nushell {
+                let name = nushell_env_var_name(name);
+                let value = nushell_string_literal(value);
+                return format!("$env.{name} = {value}");
+            }
+
             let value = shell_escape_single_quotes(value, shell_type);
             match shell_type {
                 ShellType::Bash | ShellType::Zsh => format!("export {name}='{value}'"),
                 ShellType::Fish => format!("set -gx {name} '{value}'"),
+                ShellType::Nushell => unreachable!("handled before POSIX-style escaping"),
                 ShellType::PowerShell => format!("$env:{name} = '{value}'"),
             }
         })
