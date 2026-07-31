@@ -1,7 +1,63 @@
 use ai::LLMProvider;
 use clap::Parser;
+use warp::TuiLoginPhase;
 
-use super::{TuiArgs, parse_resume_token};
+use super::{StartupAccountAction, TuiArgs, parse_resume_token, startup_account_action};
+
+#[test]
+fn logged_out_startup_stays_local_without_resume() {
+    assert_eq!(
+        startup_account_action(&TuiLoginPhase::LoggedOut, false),
+        StartupAccountAction::StayLocal
+    );
+}
+
+#[test]
+fn logged_out_resume_begins_hosted_login_without_consuming_local_startup() {
+    assert_eq!(
+        startup_account_action(&TuiLoginPhase::LoggedOut, true),
+        StartupAccountAction::BeginHostedLogin
+    );
+}
+
+#[test]
+fn authenticated_resume_restores_immediately() {
+    assert_eq!(
+        startup_account_action(&TuiLoginPhase::LoggedIn, true),
+        StartupAccountAction::RestoreResume
+    );
+}
+
+#[test]
+fn active_hosted_login_keeps_showing_auth() {
+    let phase = TuiLoginPhase::AwaitingLogin {
+        verification_uri: None,
+        user_code: None,
+    };
+    assert_eq!(
+        startup_account_action(&phase, false),
+        StartupAccountAction::ShowHostedLogin
+    );
+    assert_eq!(
+        startup_account_action(&phase, true),
+        StartupAccountAction::ShowHostedLogin
+    );
+}
+
+#[test]
+fn failed_optional_login_returns_to_local_session_and_keeps_resume_pending() {
+    let phase = TuiLoginPhase::Failed {
+        message: "failed".to_owned(),
+    };
+    assert_eq!(
+        startup_account_action(&phase, false),
+        StartupAccountAction::StayLocal
+    );
+    assert_eq!(
+        startup_account_action(&phase, true),
+        StartupAccountAction::StayLocal
+    );
+}
 
 #[test]
 fn parses_provider_api_key_setup_flag() {

@@ -183,6 +183,7 @@ use crate::ai::ambient_agents::AmbientAgentTaskId;
 use crate::ai::ambient_agents::telemetry::{CloudAgentTelemetryEvent, CloudModeEntryPoint};
 #[cfg(all(feature = "local_fs", not(target_family = "wasm")))]
 use crate::ai::ambient_agents::telemetry::{HandoffEntryPoint, HandoffSurface};
+use crate::ai::backend::{AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel};
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::agent_view::agent_input_footer::editor::AgentToolbarEditorMode;
 use crate::ai::blocklist::agent_view::editor::{AgentToolbarEditorEvent, AgentToolbarEditorModal};
@@ -4245,7 +4246,9 @@ impl Workspace {
         shell: Option<AvailableShell>,
         ctx: &mut ViewContext<Self>,
     ) {
-        let show_warp_home = !ContextFlag::CreateNewSession.is_enabled();
+        let show_warp_home = !ContextFlag::CreateNewSession.is_enabled()
+            && (cfg!(target_family = "wasm")
+                || AuthStateProvider::as_ref(ctx).get().is_logged_in());
         let mut placeholder_pane = None;
         let open_warp_drive = if !show_warp_home {
             if self.should_trigger_get_started_onboarding(ctx) {
@@ -4741,6 +4744,22 @@ impl Workspace {
 
     /// Add a new terminal tab and enter the agent view with a new conversation.
     fn add_terminal_tab_with_new_agent_view(&mut self, ctx: &mut ViewContext<Self>) {
+        if !AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx) {
+            if AgentBackendSelectionModel::selected_or_default(ctx) == AgentBackend::WarpHosted
+                && AgentBackend::WarpHosted.availability(ctx)
+                    == AgentBackendAvailability::RequiresWarpLogin
+            {
+                AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
+                    auth_manager.attempt_login_gated_feature(
+                        "Warp Agent",
+                        AuthViewVariant::RequireLoginCloseable,
+                        ctx,
+                    );
+                });
+            }
+            return;
+        }
+
         let was_left_panel_open = self.active_tab_pane_group().as_ref(ctx).left_panel_open;
         self.add_new_session_tab_internal_with_default_session_mode_behavior(
             NewSessionSource::Tab,
@@ -6730,7 +6749,7 @@ impl Workspace {
     ) -> Vec<MenuItem<WorkspaceAction>> {
         let mut menu_items = vec![];
 
-        let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);
+        let is_any_ai_enabled = AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx);
         let ai_settings = AISettings::as_ref(ctx);
         let effective_default = ai_settings.default_session_mode(ctx);
         let default_tab_config_path = ai_settings.default_tab_config_path().to_string();
@@ -18055,7 +18074,7 @@ impl Workspace {
                         );
                     }
                     OpenWarpAI => {
-                        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+                        if !AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx) {
                             return;
                         }
 
@@ -23613,7 +23632,15 @@ impl Workspace {
         }
     }
 
-    /// Triggers the necessary cleanup for when a user logs out.
+    /// Refreshes account-dependent workspace state after logout while retaining
+    /// local terminal sessions.
+    pub fn retain_after_log_out(&mut self, ctx: &mut ViewContext<Self>) {
+        self.auth_state = AuthStateProvider::as_ref(ctx).get().clone();
+        self.update_left_panel_available_views(ctx);
+        ctx.notify();
+    }
+
+    /// Triggers the necessary cleanup before the workspace is destroyed on logout.
     pub fn on_log_out(&mut self, ctx: &mut ViewContext<Self>) {
         // Logging out should mimic the same behaviour as closing a window.
         // This gives views a chance to clean up any state through on_view_detached before being dropped.
@@ -26268,7 +26295,7 @@ impl View for Workspace {
             context.set.insert("IsOnline");
         }
 
-        if AISettings::as_ref(app).is_any_ai_enabled(app) {
+        if AISettings::as_ref(app).is_selected_agent_backend_enabled(app) {
             context.set.insert(flags::IS_ANY_AI_ENABLED);
         }
 

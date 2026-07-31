@@ -1360,6 +1360,37 @@ fn test_merge_cloud_conversation_metadata() {
     });
 }
 
+#[test]
+fn cloud_metadata_merge_does_not_rekey_device_local_conversation() {
+    use crate::ai::agent::conversation::AIConversation;
+
+    App::test((), |mut app| async move {
+        let history_model =
+            app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], vec![], &[]));
+        let terminal_view_id = EntityId::new();
+        let conversation = AIConversation::new(false, false);
+        let conversation_id = conversation.id();
+
+        history_model.update(&mut app, |model, ctx| {
+            model.restore_conversations(terminal_view_id, vec![conversation], ctx);
+            model.merge_cloud_conversation_metadata(vec![create_server_metadata(
+                "Unrelated cloud conversation",
+                "server-token",
+                1.0,
+                None,
+            )]);
+        });
+
+        history_model.read(&app, |model, _| {
+            let conversation = model
+                .conversation(&conversation_id)
+                .expect("device-local conversation should remain in local history");
+            assert!(conversation.server_conversation_token().is_none());
+            assert!(conversation.server_metadata().is_none());
+        });
+    });
+}
+
 /// Test that when a conversation is restored BEFORE cloud metadata is fetched,
 /// the server_metadata is populated when merge_cloud_conversation_metadata is called.
 #[test]

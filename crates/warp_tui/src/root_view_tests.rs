@@ -21,7 +21,7 @@ fn add_root(app: &mut App) -> (WindowId, warpui_core::ViewHandle<RootTuiView>) {
 }
 
 #[test]
-fn root_projects_only_the_focused_retained_session_view() {
+fn root_defaults_to_terminal_and_projects_only_the_focused_retained_session_view() {
     App::test((), |mut app| async move {
         register_tui_session_view_test_singletons(&mut app);
         add_test_semantic_selection(&mut app);
@@ -43,10 +43,6 @@ fn root_projects_only_the_focused_retained_session_view() {
         let first_id = app.update(|ctx| {
             TuiSessions::register_session(&sessions, first, first_manager, true, ctx)
         });
-        app.read(|ctx| {
-            assert!(root.as_ref(ctx).child_view_ids(ctx).is_empty());
-        });
-        root.update(&mut app, |root, ctx| root.show_terminal(ctx));
         app.read(|ctx| {
             assert_eq!(root.as_ref(ctx).child_view_ids(ctx), vec![first_view_id]);
             assert!(ctx.check_view_or_child_focused(window_id, &first_view_id));
@@ -95,6 +91,11 @@ fn root_projects_only_the_focused_retained_session_view() {
         app.read(|ctx| {
             assert!(root.as_ref(ctx).child_view_ids(ctx).is_empty());
             assert!(ctx.check_view_or_child_focused(window_id, &root.id()));
+        });
+        root.update(&mut app, |root, ctx| root.show_terminal(ctx));
+        app.read(|ctx| {
+            assert_eq!(root.as_ref(ctx).child_view_ids(ctx), vec![cloud_view.id()]);
+            assert!(ctx.check_view_or_child_focused(window_id, &cloud_view.id()));
         });
     });
 }

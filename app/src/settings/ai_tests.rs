@@ -935,6 +935,61 @@ fn test_voice_input_languages_includes_common_languages() {
     }
 }
 #[test]
+fn selected_backend_enablement_distinguishes_hosted_and_local_settings() {
+    use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel};
+
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        app.add_singleton_model(|_| AuthStateProvider::new_for_test());
+        app.add_singleton_model(UserWorkspaces::default_mock);
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings.is_any_ai_enabled.set_value(false, ctx).unwrap();
+            settings.local_agent_enabled.set_value(true, ctx).unwrap();
+        });
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(!settings.is_selected_agent_backend_enabled(ctx));
+        });
+
+        AgentBackendSelectionModel::handle(&app).update(&mut app, |selection, ctx| {
+            selection.set_selected(AgentBackend::LocalAcp, ctx);
+        });
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(settings.is_selected_agent_backend_enabled(ctx));
+        });
+    });
+}
+
+#[test]
+fn logged_out_local_agent_intent_keeps_local_surface_and_history_available() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        app.add_singleton_model(|_| AuthStateProvider::new_logged_out_for_test());
+        app.add_singleton_model(UserWorkspaces::default_mock);
+
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings.is_any_ai_enabled.set_value(false, ctx).unwrap();
+            settings.local_agent_enabled.set_value(true, ctx).unwrap();
+            settings
+                .default_session_mode_internal
+                .set_value(DefaultSessionMode::Agent, ctx)
+                .unwrap();
+        });
+
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(settings.is_local_agent_enabled(ctx));
+            assert!(!settings.is_any_ai_enabled(ctx));
+            assert!(settings.is_conversation_history_available(ctx));
+            assert_eq!(
+                settings.default_session_mode(ctx),
+                DefaultSessionMode::Agent
+            );
+        });
+    });
+}
+
+#[test]
 fn ai_autodetection_defaults_to_opt_in() {
     App::test((), |mut app| async move {
         initialize_settings_for_tests(&mut app);

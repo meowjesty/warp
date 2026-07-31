@@ -34,6 +34,18 @@ pub struct TuiUserInfoSnapshot {
     pub org: Option<String>,
 }
 
+impl TuiUserInfoSnapshot {
+    pub(super) fn redact_logged_out_fields(mut self) -> Self {
+        if !self.is_logged_in {
+            self.username = None;
+            self.email = None;
+            self.user_id = None;
+            self.org = None;
+        }
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum TuiUserInfoManagerEvent {
     Updated,
@@ -79,6 +91,7 @@ impl TuiUserInfoManager {
             user_id: auth.user_id().map(|uid| uid.as_string()),
             org,
         }
+        .redact_logged_out_fields()
     }
 
     fn refresh(&mut self, ctx: &mut ModelContext<Self>) {

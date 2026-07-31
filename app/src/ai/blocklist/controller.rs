@@ -56,11 +56,14 @@ use crate::ai::agent_events::AgentMessageEventMetadata;
 #[cfg(not(target_family = "wasm"))]
 use crate::ai::agent_sdk::ClaudeHarness;
 use crate::ai::ambient_agents::AmbientAgentTaskId;
+use crate::ai::backend::{AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel};
 use crate::ai::document::ai_document_model::{
     AIDocumentId, AIDocumentModel, AIDocumentUserEditStatus,
 };
 use crate::ai::llms::{LLMId, LLMPreferences};
 use crate::ai::skills::{ActiveSkillLookupError, SkillManager};
+use crate::auth::auth_manager::AuthManager;
+use crate::auth::auth_view_modal::AuthViewVariant;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::features::FeatureFlag;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
@@ -72,6 +75,7 @@ use crate::server::server_api::AIApiError;
 #[cfg(not(target_family = "wasm"))]
 use crate::server::server_api::ServerApiProvider;
 use crate::server::telemetry::TelemetryEvent;
+use crate::settings::AISettings;
 use crate::terminal::ShellLaunchData;
 use crate::terminal::model::block::{
     BlockId, CURSOR_MARKER, formatted_terminal_contents_for_input,
@@ -2366,6 +2370,38 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
+        // The current response stream is Warp-hosted. Retain local selection
+        // without falling through to login until Phase 2 installs ACP dispatch.
+        match AgentBackendSelectionModel::selected_or_default(ctx) {
+            AgentBackend::LocalAcp => {
+                if !AISettings::as_ref(ctx).is_local_agent_enabled(ctx) {
+                    return Err(anyhow!("The local Agent backend is disabled"));
+                }
+                return Err(anyhow!(
+                    "The local ACP backend transport is not available in this build phase"
+                ));
+            }
+            AgentBackend::WarpHosted => {
+                if AgentBackend::WarpHosted.availability(ctx)
+                    == AgentBackendAvailability::RequiresWarpLogin
+                {
+                    AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
+                        auth_manager.attempt_login_gated_feature(
+                            "Warp Agent",
+                            AuthViewVariant::RequireLoginCloseable,
+                            ctx,
+                        );
+                    });
+                    return Err(anyhow!(
+                        "Warp login is required for the hosted Agent backend"
+                    ));
+                }
+                if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+                    return Err(anyhow!("The hosted Agent backend is disabled"));
+                }
+            }
+        }
+
         let history_model = BlocklistAIHistoryModel::handle(ctx);
         let (
             conversation_id,

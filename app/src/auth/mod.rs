@@ -39,6 +39,7 @@ use crate::code::editor_management::{CodeEditorStatus, CodeEditorSummary};
 use crate::env_vars::manager::EnvVarCollectionManager;
 use crate::notebooks::manager::NotebookManager;
 use crate::palette::PaletteMode;
+use crate::server::cloud_objects::listener::Listener;
 use crate::server::cloud_objects::update_manager::UpdateManager;
 use crate::server::sync_queue::SyncQueue;
 use crate::server::telemetry::{PaletteSource, TelemetryEvent};
@@ -275,6 +276,7 @@ pub fn log_out(app: &mut AppContext) {
     UpdateManager::handle(app).update(app, |manager, _| {
         manager.stop_polling_for_updated_objects();
     });
+    Listener::handle(app).update(app, |listener, _| listener.handle_logout());
     TeamUpdateManager::handle(app).update(app, |manager, _| {
         manager.stop_polling_for_workspace_metadata_updates();
     });

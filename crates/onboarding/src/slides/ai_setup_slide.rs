@@ -34,17 +34,18 @@ const WARP_AGENT_FEATURES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub enum AiSetupSlideAction {
     SelectWarpAgent,
+    SelectCodex,
     SelectThirdParty,
     BackClicked,
     NextClicked,
 }
 
-/// The "Choose your AI setup" slide (DES-816 V3), shown on the AI-first path for
-/// users enrolled in the FREE_AI_REMOVAL experiment arm. Forks between the Warp
-/// agent (paid-plan path) and third-party agents (works on Free).
+/// The "Choose your AI setup" slide (DES-816 V3), shown on the AI-first path.
+/// Forks between Warp Agent, local Codex, and other third-party agents.
 pub struct AiSetupSlide {
     onboarding_state: ModelHandle<OnboardingStateModel>,
     warp_agent_mouse_state: MouseStateHandle,
+    codex_mouse_state: MouseStateHandle,
     third_party_mouse_state: MouseStateHandle,
     back_button: button::Button,
     next_button: button::Button,
@@ -56,6 +57,7 @@ impl AiSetupSlide {
         Self {
             onboarding_state,
             warp_agent_mouse_state: MouseStateHandle::default(),
+            codex_mouse_state: MouseStateHandle::default(),
             third_party_mouse_state: MouseStateHandle::default(),
             back_button: button::Button::default(),
             next_button: button::Button::default(),
@@ -65,8 +67,8 @@ impl AiSetupSlide {
 
     // The final DES-816 visual exports have not landed yet, so the right panel
     // reuses existing bundled assets that match each choice: the agent
-    // experience for "Use Warp agent" and the CLI-agent toolbar for
-    // "Use third party agents".
+    // experience for Warp Agent and local Codex, and the CLI-agent toolbar
+    // for third-party agents.
     pub(crate) const VISUAL_IMAGE_PATHS: &'static [&'static str] = &[
         "async/png/onboarding/welcome_agent.png",
         "async/png/onboarding/thirdparty_toolbar_enabled_vertical.png",
@@ -116,7 +118,7 @@ impl AiSetupSlide {
             .finish();
 
         let subtitle = FormattedTextElement::from_str(
-            "Choose if you'd like to use Warp Agent or third party agents.",
+            "Choose Warp Agent, Codex, or another third party agent.",
             appearance.ui_font_family(),
             16.,
         )
@@ -146,6 +148,12 @@ impl AiSetupSlide {
             self.warp_agent_mouse_state.clone(),
         );
 
+        let codex_card = self.render_codex_card(
+            appearance,
+            matches!(choice, AiSetupChoice::Codex),
+            self.codex_mouse_state.clone(),
+        );
+
         let third_party_card = self.render_third_party_card(
             appearance,
             matches!(choice, AiSetupChoice::ThirdParty),
@@ -161,6 +169,7 @@ impl AiSetupSlide {
                         .with_margin_bottom(12.)
                         .finish(),
                 )
+                .with_child(Container::new(codex_card).with_margin_bottom(12.).finish())
                 .with_child(third_party_card)
                 .finish(),
         )
@@ -338,6 +347,59 @@ impl AiSetupSlide {
         )
     }
 
+    fn render_codex_card(
+        &self,
+        appearance: &Appearance,
+        is_selected: bool,
+        mouse_state: MouseStateHandle,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let bg_solid = theme.background().into_solid();
+        let text_color = if is_selected {
+            internal_colors::text_main(theme, bg_solid)
+        } else {
+            internal_colors::text_sub(theme, bg_solid)
+        };
+
+        let label = appearance
+            .ui_builder()
+            .paragraph("Continue with Codex")
+            .with_style(UiComponentStyles {
+                font_size: Some(16.),
+                font_weight: Some(Weight::Semibold),
+                font_color: Some(text_color),
+                ..Default::default()
+            })
+            .build()
+            .finish();
+
+        let description = FormattedTextElement::from_str(
+            "Use Codex locally in Warp's native Agent surface.",
+            appearance.ui_font_family(),
+            14.,
+        )
+        .with_color(text_color)
+        .with_weight(Weight::Normal)
+        .with_alignment(TextAlignment::Left)
+        .with_line_height_ratio(1.2)
+        .finish();
+
+        let content = Flex::column()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(label)
+            .with_child(Container::new(description).with_margin_top(12.).finish())
+            .finish();
+
+        Self::render_card_chrome(
+            appearance,
+            is_selected,
+            mouse_state,
+            AiSetupSlideAction::SelectCodex,
+            content,
+        )
+    }
+
     fn render_third_party_card(
         &self,
         appearance: &Appearance,
@@ -365,7 +427,7 @@ impl AiSetupSlide {
             .finish();
 
         let description = FormattedTextElement::from_str(
-            "Use agents like Claude Code, Codex, and Gemini.",
+            "Use agents like Claude Code and Gemini CLI.",
             appearance.ui_font_family(),
             14.,
         )
@@ -434,10 +496,12 @@ impl AiSetupSlide {
 
     fn render_visual(&self, choice: AiSetupChoice) -> Box<dyn Element> {
         match choice {
-            AiSetupChoice::WarpAgent => layout::onboarding_right_panel_with_bg(
-                Self::VISUAL_IMAGE_PATHS[0],
-                layout::FOREGROUND_LAYOUT_DEFAULT,
-            ),
+            AiSetupChoice::WarpAgent | AiSetupChoice::Codex => {
+                layout::onboarding_right_panel_with_bg(
+                    Self::VISUAL_IMAGE_PATHS[0],
+                    layout::FOREGROUND_LAYOUT_DEFAULT,
+                )
+            }
             AiSetupChoice::ThirdParty => layout::onboarding_right_panel_with_bg(
                 Self::VISUAL_IMAGE_PATHS[1],
                 layout::FOREGROUND_LAYOUT_THIRD_PARTY,
@@ -484,11 +548,19 @@ impl AiSetupSlide {
 
 impl OnboardingSlide for AiSetupSlide {
     fn on_up(&mut self, ctx: &mut ViewContext<Self>) {
-        self.select_choice(AiSetupChoice::WarpAgent, ctx);
+        let choice = match self.choice(ctx) {
+            AiSetupChoice::WarpAgent | AiSetupChoice::Codex => AiSetupChoice::WarpAgent,
+            AiSetupChoice::ThirdParty => AiSetupChoice::Codex,
+        };
+        self.select_choice(choice, ctx);
     }
 
     fn on_down(&mut self, ctx: &mut ViewContext<Self>) {
-        self.select_choice(AiSetupChoice::ThirdParty, ctx);
+        let choice = match self.choice(ctx) {
+            AiSetupChoice::WarpAgent => AiSetupChoice::Codex,
+            AiSetupChoice::Codex | AiSetupChoice::ThirdParty => AiSetupChoice::ThirdParty,
+        };
+        self.select_choice(choice, ctx);
     }
 
     fn on_enter(&mut self, ctx: &mut ViewContext<Self>) {
@@ -503,6 +575,9 @@ impl TypedActionView for AiSetupSlide {
         match action {
             AiSetupSlideAction::SelectWarpAgent => {
                 self.select_choice(AiSetupChoice::WarpAgent, ctx);
+            }
+            AiSetupSlideAction::SelectCodex => {
+                self.select_choice(AiSetupChoice::Codex, ctx);
             }
             AiSetupSlideAction::SelectThirdParty => {
                 self.select_choice(AiSetupChoice::ThirdParty, ctx);

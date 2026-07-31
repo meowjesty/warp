@@ -2,9 +2,9 @@
 //!
 //! `warp_tui` boots the real headless Warp app via [`crate::run_tui`]. Once
 //! shared initialization is done, [`init`] registers the [`TuiLoginModel`] that
-//! the TUI observes, mounts the TUI immediately (so it renders right away), and
-//! — when the user isn't logged in yet — drives the device-authorization login
-//! flow, flipping the model to [`TuiLoginPhase::LoggedIn`] when it completes.
+//! the TUI observes and mounts the TUI immediately. Warp authentication is
+//! optional: logged-out users remain in an idle local-first state until a hosted
+//! feature explicitly begins device authorization.
 mod mcp;
 mod user_info;
 
@@ -21,10 +21,12 @@ use crate::ai::mcp::FileBasedMCPManager;
 use crate::auth::auth_manager::{AuthManager, AuthManagerEvent};
 use crate::auth::{self, AuthStateProvider};
 
-/// Login state of the headless TUI, observed by the `warp_tui` root view to
-/// decide whether to show the login placeholder or the input UI.
+/// Account state of the headless TUI, observed by the `warp_tui` root view.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TuiLoginPhase {
-    /// Waiting for the user to finish the device-authorization login. The
+    /// No Warp account is authenticated. Local terminal sessions remain usable.
+    LoggedOut,
+    /// Waiting for the user to finish an explicitly requested device login. The
     /// verification URL/code are surfaced in the placeholder once known (the
     /// alt screen hides stdout, so they can't be printed there).
     AwaitingLogin {
@@ -41,9 +43,9 @@ pub enum TuiLoginPhase {
 pub enum TuiLoginEvent {
     /// The login phase changed and the root view must repaint.
     PhaseChanged,
-    /// Authentication completed and the TUI can create its terminal session.
+    /// Authentication completed and hosted features are available.
     LoggedIn,
-    /// The current user logged out and the TUI should return to authentication.
+    /// The current user logged out; local terminal sessions remain available.
     LoggedOut,
 }
 
@@ -68,18 +70,15 @@ impl SingletonEntity for TuiLoginModel {}
 
 /// Entry point invoked from `run_internal` once the headless app is initialized.
 ///
-/// Registers the [`TuiLoginModel`], mounts the TUI immediately, and runs the
-/// device-authorization login flow when the user isn't already logged in.
+/// Registers the [`TuiLoginModel`] and mounts the TUI immediately. Missing Warp
+/// authentication is idle and never blocks the local terminal from mounting.
 pub(crate) fn init(mount: TuiMountFn, ctx: &mut AppContext) {
     let logged_in = AuthStateProvider::as_ref(ctx).get().is_logged_in();
 
     let initial_phase = if logged_in {
         TuiLoginPhase::LoggedIn
     } else {
-        TuiLoginPhase::AwaitingLogin {
-            verification_uri: None,
-            user_code: None,
-        }
+        TuiLoginPhase::LoggedOut
     };
     ctx.add_singleton_model(move |_| TuiLoginModel {
         phase: initial_phase,
@@ -87,19 +86,15 @@ pub(crate) fn init(mount: TuiMountFn, ctx: &mut AppContext) {
     ctx.add_singleton_model(TuiMcpManager::new);
     ctx.add_singleton_model(TuiUserInfoManager::new);
 
-    // Keep the auth subscription alive for the full process lifetime so a
-    // logged-in TUI can complete device authorization again after logout.
+    // Keep the auth subscription alive for the full process lifetime so hosted
+    // features can explicitly request device authorization after startup/logout.
     ctx.subscribe_to_model(&AuthManager::handle(ctx), |_, event, ctx| {
         handle_auth_manager_event(event, ctx);
     });
-    // Mount the TUI now so it renders immediately; the root view shows the
-    // login placeholder until the model flips to `LoggedIn`.
     mount(ctx);
 
     if logged_in {
         activate_global_mcp_servers(ctx);
-    } else {
-        authorize_device(ctx);
     }
 }
 
@@ -110,6 +105,13 @@ fn handle_auth_manager_event(event: &AuthManagerEvent, ctx: &mut AppContext) {
             verification_url_complete,
             user_code,
         } => {
+            if !matches!(
+                TuiLoginModel::as_ref(ctx).phase(),
+                TuiLoginPhase::AwaitingLogin { .. }
+            ) {
+                return;
+            }
+
             // Prefer the "complete" URL (device code pre-filled) for opening.
             let url_to_open = verification_url_complete
                 .as_deref()
@@ -130,17 +132,44 @@ fn handle_auth_manager_event(event: &AuthManagerEvent, ctx: &mut AppContext) {
             set_login_phase(ctx, TuiLoginPhase::LoggedIn);
             activate_global_mcp_servers(ctx);
         }
-        AuthManagerEvent::AuthFailed(err) => set_login_phase(
-            ctx,
-            TuiLoginPhase::Failed {
-                message: format!("{err:#}"),
-            },
-        ),
-        _ => {}
+        AuthManagerEvent::AuthFailed(err) => {
+            if matches!(
+                TuiLoginModel::as_ref(ctx).phase(),
+                TuiLoginPhase::AwaitingLogin { .. }
+            ) {
+                set_login_phase(
+                    ctx,
+                    TuiLoginPhase::Failed {
+                        message: format!("{err:#}"),
+                    },
+                );
+            }
+        }
+        AuthManagerEvent::AttemptedLoginGatedFeature { .. } => begin_tui_warp_login(ctx),
+        AuthManagerEvent::CreateAnonymousUserFailed
+        | AuthManagerEvent::SkippedLogin
+        | AuthManagerEvent::NeedsReauth
+        | AuthManagerEvent::LoginOverrideDetected(_)
+        | AuthManagerEvent::MintCustomTokenFailed(_) => {}
     }
 }
 
-fn authorize_device(ctx: &mut AppContext) {
+/// Starts an explicit Warp-hosted login flow for the TUI.
+pub fn begin_tui_warp_login(ctx: &mut AppContext) {
+    if matches!(
+        TuiLoginModel::as_ref(ctx).phase(),
+        TuiLoginPhase::AwaitingLogin { .. }
+    ) {
+        return;
+    }
+
+    set_login_phase(
+        ctx,
+        TuiLoginPhase::AwaitingLogin {
+            verification_uri: None,
+            user_code: None,
+        },
+    );
     AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
         auth_manager.authorize_device(ctx);
     });
@@ -161,7 +190,7 @@ fn activate_global_mcp_servers(ctx: &mut AppContext) {
     });
 }
 
-/// Logs out the current TUI user and sends them to Warp web's logged-out flow.
+/// Logs out the current TUI user without taking down local terminal sessions.
 pub fn log_out_tui(ctx: &mut AppContext) {
     auth::log_out_and_open_web(ctx);
     set_logged_out_phase(ctx);
@@ -169,10 +198,7 @@ pub fn log_out_tui(ctx: &mut AppContext) {
 
 fn set_logged_out_phase(ctx: &mut AppContext) {
     TuiLoginModel::handle(ctx).update(ctx, |model, ctx| {
-        model.phase = TuiLoginPhase::AwaitingLogin {
-            verification_uri: None,
-            user_code: None,
-        };
+        model.phase = TuiLoginPhase::LoggedOut;
         ctx.notify();
         ctx.emit(TuiLoginEvent::PhaseChanged);
         ctx.emit(TuiLoginEvent::LoggedOut);

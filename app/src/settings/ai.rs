@@ -1164,7 +1164,17 @@ define_settings_group!(AISettings, settings: [
         surface: settings::SettingSurfaces::GUI,
         private: false,
         toml_path: "agents.warp_agent.is_any_ai_enabled",
-        description: "Controls whether all AI features are enabled.",
+        description: "Controls whether Warp-hosted AI features are enabled.",
+    },
+    local_agent_enabled: LocalAgentEnabled {
+        type: bool,
+        default: true,
+        supported_platforms: SupportedPlatforms::ALL,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::ALL,
+        private: true,
+        toml_path: "agents.local_agent.enabled",
+        description: "Controls whether device-local Agent backends are enabled.",
     },
     // This field should not be referenced directly to lookup active AI enablement -- use the
     // `is_active_ai_enabled()` getter.
@@ -2165,25 +2175,37 @@ impl AISettings {
         contains_remote_blocks || contains_restored_remote_blocks
     }
 
-    pub fn is_any_ai_enabled(&self, app: &AppContext) -> bool {
-        // Disable AI for anonymous and logged-out users.
-        let is_anonymous_or_logged_out = AuthStateProvider::as_ref(app)
-            .get()
-            .is_anonymous_or_logged_out();
+    /// Whether the native Agent surface and device-local Agent settings are enabled.
+    /// This reflects user intent and deliberately does not require a Warp account.
+    pub fn is_local_agent_enabled(&self, app: &AppContext) -> bool {
+        *self.local_agent_enabled && !self.is_ai_disabled_due_to_remote_session_org_policy(app)
+    }
 
+    /// Whether the currently selected Agent backend is enabled.
+    pub fn is_selected_agent_backend_enabled(&self, app: &AppContext) -> bool {
+        use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel};
+
+        match AgentBackendSelectionModel::selected_or_default(app) {
+            AgentBackend::WarpHosted => self.is_any_ai_enabled(app),
+            AgentBackend::LocalAcp => self.is_local_agent_enabled(app),
+        }
+    }
+
+    /// Whether Warp-hosted AI is available. Existing hosted call sites continue
+    /// to use this account-gated helper until they move behind a backend object.
+    pub fn is_any_ai_enabled(&self, app: &AppContext) -> bool {
         *self.is_any_ai_enabled
-            && !is_anonymous_or_logged_out
+            && !AuthStateProvider::as_ref(app)
+                .get()
+                .is_anonymous_or_logged_out()
             && !self.is_ai_disabled_due_to_remote_session_org_policy(app)
     }
 
-    /// Returns whether conversation history is available for the current
-    /// account and AI state.
-    ///
-    /// The stored `show_conversation_history` preference is kept separately so
-    /// an onboarding choice can take effect automatically after signup and AI
-    /// enablement without asking the user to toggle the setting again.
+    /// Returns whether device-local conversation history is available for the
+    /// current Agent intent. Cloud conversation entries remain independently
+    /// account-gated at their fetch/action boundaries.
     pub fn is_conversation_history_available(&self, app: &AppContext) -> bool {
-        self.is_any_ai_enabled(app)
+        self.is_local_agent_enabled(app)
     }
 
     /// Returns whether conversation history should currently appear in the
@@ -2197,8 +2219,14 @@ impl AISettings {
         match mode {
             // Terminal and TabConfig don't require AI.
             DefaultSessionMode::Terminal | DefaultSessionMode::TabConfig => mode,
-            // Agent and CloudAgent require AI to be enabled.
-            DefaultSessionMode::Agent | DefaultSessionMode::CloudAgent => {
+            DefaultSessionMode::Agent => {
+                if self.is_selected_agent_backend_enabled(app) {
+                    mode
+                } else {
+                    DefaultSessionMode::Terminal
+                }
+            }
+            DefaultSessionMode::CloudAgent => {
                 if self.is_any_ai_enabled(app) {
                     mode
                 } else {

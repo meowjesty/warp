@@ -993,7 +993,7 @@ fn make_new_elements_menu_items(ctx: &AppContext) -> Vec<MenuItem> {
                 let mut changes = MenuItemPropertyChanges::default();
                 let is_default_session_mode_agent =
                     AISettings::handle(ctx).read(ctx, |ai_settings, ctx| {
-                        ai_settings.is_any_ai_enabled(ctx)
+                        ai_settings.is_selected_agent_backend_enabled(ctx)
                             && ai_settings.default_session_mode(ctx) == DefaultSessionMode::Agent
                     });
                 let trigger = if is_default_session_mode_agent {
@@ -1018,7 +1018,7 @@ fn make_new_elements_menu_items(ctx: &AppContext) -> Vec<MenuItem> {
                 let mut changes = MenuItemPropertyChanges::default();
                 let (is_any_ai_enabled, is_default_session_mode_agent) = AISettings::handle(ctx)
                     .read(ctx, |ai_settings, ctx| {
-                        let enabled = ai_settings.is_any_ai_enabled(ctx);
+                        let enabled = ai_settings.is_selected_agent_backend_enabled(ctx);
                         let agent = enabled
                             && ai_settings.default_session_mode(ctx) == DefaultSessionMode::Agent;
                         (enabled, agent)

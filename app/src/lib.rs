@@ -316,7 +316,9 @@ use crate::terminal::resizable_data::ResizableData;
 use crate::terminal::view::inline_banner::ByoLlmAuthBannerSessionState;
 use crate::terminal::{AudibleBell, CustomSecretRegexUpdater, History};
 #[cfg(feature = "tui")]
-pub use crate::tui::{TuiLoginEvent, TuiLoginModel, TuiLoginPhase, log_out_tui};
+pub use crate::tui::{
+    TuiLoginEvent, TuiLoginModel, TuiLoginPhase, begin_tui_warp_login, log_out_tui,
+};
 use crate::undo_close::UndoCloseStack;
 use crate::user_config::WarpConfig;
 use crate::util::bindings::is_binding_cross_platform;
@@ -2091,6 +2093,7 @@ pub(crate) fn initialize_app(
             AIConversationId::try_from(conv.conversation.conversation_id.clone()).ok()
         })
         .collect();
+    ctx.add_singleton_model(ai::backend::AgentBackendSelectionModel::new);
     {
         let conversations = &multi_agent_conversations;
         ctx.add_singleton_model(move |_| {

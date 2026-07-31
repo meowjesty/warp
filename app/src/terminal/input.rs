@@ -7227,10 +7227,17 @@ impl Input {
                 }
                 self.set_zero_state_hint_text(ctx);
 
-                if let AISettingsChangedEvent::IsAnyAIEnabled { .. } = event {
+                if matches!(
+                    event,
+                    AISettingsChangedEvent::IsAnyAIEnabled { .. }
+                        | AISettingsChangedEvent::LocalAgentEnabled { .. }
+                ) {
                     let is_input_buffer_empty = self.editor.as_ref(ctx).buffer_text(ctx).is_empty();
-                    // If there is no AI enabled, ensure input is locked in command mode.
-                    if !ai_settings.as_ref(ctx).is_any_ai_enabled(ctx) {
+                    // If the selected backend is disabled, ensure input is locked in command mode.
+                    if !ai_settings
+                        .as_ref(ctx)
+                        .is_selected_agent_backend_enabled(ctx)
+                    {
                         self.ai_input_model.update(ctx, |input_model, ctx| {
                             input_model.set_input_config(
                                 InputConfig {
@@ -13533,7 +13540,7 @@ impl Input {
             // don't queue) are dropped rather than sent as live prompts the sharer can't accept.
             return;
         } else if FeatureFlag::AgentMode.is_enabled()
-            && AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
+            && AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx)
             && (self.ai_input_model.as_ref(ctx).is_ai_input_enabled()
                 || self.is_cloud_mode_input_v2_composing(ctx))
         {
@@ -16305,7 +16312,7 @@ impl View for Input {
             ctx.set.insert(flags::EMPTY_INPUT_BUFFER);
         }
 
-        if ai_settings.is_any_ai_enabled(app) {
+        if ai_settings.is_selected_agent_backend_enabled(app) {
             ctx.set.insert(flags::IS_ANY_AI_ENABLED);
         }
 

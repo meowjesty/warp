@@ -19,6 +19,7 @@ use super::PrivacySettings;
 use super::ai::ExecutionProfiles;
 use super::cloud_preferences::{CloudPreferencesSettings, CloudPreferencesSettingsChangedEvent};
 use super::manager::SettingsEvent;
+use crate::auth::AuthStateProvider;
 use crate::auth::auth_state::AuthState;
 use crate::cloud_object::model::generic_string_model::GenericStringObjectId;
 use crate::cloud_object::model::persistence::CloudModel;
@@ -238,6 +239,9 @@ impl CloudPreferencesSyncer {
         // before handle_initial_load has a chance to determine sync direction.
         ctx.subscribe_to_model(&UpdateManager::handle(ctx), |syncer, _, event, ctx| {
             if let UpdateManagerEvent::CloudPreferencesUpdated { updated } = event {
+                if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
+                    return;
+                }
                 // Defer cloud→local updates until `handle_initial_load`
                 // has determined the correct sync direction. The
                 // `CloudPreferencesUpdated` event fires synchronously
@@ -388,6 +392,11 @@ impl CloudPreferencesSyncer {
                 Timer::after(Self::RETRY_POLL).await;
             },
             |me, _, ctx| {
+                if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
+                    me.retry_failed_settings(ctx);
+                    return;
+                }
+
                 let ids_to_retry = CloudModel::handle(ctx).update(ctx, |cloud_model, _ctx| {
                     cloud_model
                         .cloud_objects()
@@ -485,7 +494,7 @@ impl CloudPreferencesSyncer {
         ctx: &mut ModelContext<Self>,
     ) {
         // Inert when cloud sync is disabled for this surface (e.g. the TUI).
-        if !self.sync_enabled {
+        if !self.sync_enabled || !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
             return;
         }
 
@@ -494,7 +503,9 @@ impl CloudPreferencesSyncer {
         // We wait for the cloud objects to load because we need to know if there are any cloud preferences
         // to sync.
         ctx.spawn(update_manager.initial_load_complete(), move |me, _, ctx| {
-            me.handle_initial_load(force_cloud_to_match_local, ctx);
+            if AuthStateProvider::as_ref(ctx).get().is_logged_in() {
+                me.handle_initial_load(force_cloud_to_match_local, ctx);
+            }
         });
 
         PrivacySettings::handle(ctx).update(ctx, |privacy_settings, ctx| {
@@ -680,8 +691,9 @@ impl CloudPreferencesSyncer {
         keys_to_sync: Vec<String>,
         ctx: &mut ModelContext<Self>,
     ) {
-        // Inert when cloud sync is disabled for this surface (e.g. the TUI).
-        if !self.sync_enabled {
+        // Inert when cloud sync is disabled for this surface (e.g. the TUI) or
+        // no Warp account is authenticated.
+        if !self.sync_enabled || !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
             return;
         }
 

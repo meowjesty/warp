@@ -1,0 +1,27 @@
+[package]
+name = "acp_client"
+version = "0.1.0"
+edition = "2024"
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "acp-echo-fixture"
+path = "src/bin/acp_echo_fixture.rs"
+
+[[bin]]
+name = "acp-probe"
+path = "src/bin/acp_probe.rs"
+
+[dependencies]
+agent-client-protocol.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+instant.workspace = true
+libc.workspace = true
+tempfile.workspace = true
