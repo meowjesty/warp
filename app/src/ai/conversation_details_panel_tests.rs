@@ -13,6 +13,7 @@ use crate::ai::agent::conversation::{
 };
 use crate::ai::ambient_agents::task::{AgentConfigSnapshot, HarnessConfig, TaskPrincipalInfo};
 use crate::ai::ambient_agents::{AmbientAgentTask, AmbientAgentTaskState};
+use crate::ai::backend::{AcpAgentId, PersistedAgentBackendIdentity};
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 use crate::auth::UserUid;
 use crate::cloud_object::{Revision, ServerMetadata, ServerPermissions};
@@ -61,6 +62,7 @@ fn test_from_conversation_prefers_server_creator_profile() {
             "/tmp/server-creator-profile",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -170,6 +172,35 @@ fn create_restored_conversation(
         .expect("restored conversation should build")
 }
 
+#[test]
+fn conversation_details_only_offer_fork_for_hosted_conversations() {
+    App::test((), |mut app| async move {
+        let hosted = create_restored_conversation(
+            AIConversationId::new(),
+            "hosted-root",
+            "/tmp/hosted",
+            AgentConversationData::default(),
+        );
+        let local = create_restored_conversation(
+            AIConversationId::new(),
+            "local-root",
+            "/tmp/local",
+            AgentConversationData {
+                backend_identity: PersistedAgentBackendIdentity::Acp {
+                    agent_id: AcpAgentId::new("codex"),
+                    session_id: Some("opaque-session".to_string()),
+                },
+                ..Default::default()
+            },
+        );
+
+        app.update(|ctx| {
+            assert!(ConversationDetailsData::from_conversation(&hosted, ctx).can_fork);
+            assert!(!ConversationDetailsData::from_conversation(&local, ctx).can_fork);
+        });
+    });
+}
+
 fn create_test_server_metadata(
     server_token: &str,
     creator_uid: Option<String>,
@@ -224,6 +255,7 @@ fn test_from_task_includes_linked_directory_when_run_id_matches() {
             directory,
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -370,6 +402,7 @@ fn test_from_conversation_populates_local_conversation_fields() {
             directory,
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -484,6 +517,7 @@ fn test_from_task_includes_linked_directory_when_server_token_matches() {
             directory,
             AgentConversationData {
                 server_conversation_token: Some(server_token.to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,

@@ -54,6 +54,26 @@ pub(crate) fn rename_conversation<T: View>(
     }
 
     let history = BlocklistAIHistoryModel::handle(ctx);
+    let is_local_backend = history.read(ctx, |history, _| {
+        history
+            .conversation(&conversation_id)
+            .is_some_and(|conversation| !conversation.backend_identity().is_warp_hosted())
+    });
+    if is_local_backend {
+        history.update(ctx, |history, ctx| {
+            history.apply_conversation_title(conversation_id, title.clone(), ctx);
+        });
+        let window_id = ctx.window_id();
+        ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+            toast_stack.add_ephemeral_toast(
+                DismissibleToast::success(format!("Conversation renamed to {title}")),
+                window_id,
+                ctx,
+            );
+        });
+        return;
+    }
+
     let server_conversation_id = match history.update(ctx, |history, ctx| {
         history.begin_conversation_rename(conversation_id, title.clone(), ctx)
     }) {

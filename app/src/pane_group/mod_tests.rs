@@ -385,6 +385,7 @@ fn persisted_remote_child_conversation(
             conversation_id: conversation_id.to_string(),
             conversation_data: serde_json::to_string(&AgentConversationData {
                 server_conversation_token: Some("restored-child-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,

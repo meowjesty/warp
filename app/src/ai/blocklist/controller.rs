@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use acp_client::AcpSessionStart;
 use ai::skills::{ParsedSkill, SkillPathOrigin, SkillReference};
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
@@ -61,10 +63,10 @@ use crate::ai::agent_sdk::ClaudeHarness;
 use crate::ai::ambient_agents::AmbientAgentTaskId;
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
 use crate::ai::backend::local_acp::{
-    AcpSessionManager, AcpSessionRegistry, LocalAcpResponseStream, LocalAcpResponseStreamEvent,
-    ensure_local_acp_execution_approved,
+    AcpSessionManager, AcpSessionRegistry, LocalAcpRequest, LocalAcpResponseStream,
+    LocalAcpResponseStreamEvent, ensure_local_acp_execution_approved,
 };
-use crate::ai::backend::{AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel};
+use crate::ai::backend::{AgentBackend, AgentBackendAvailability, PersistedAgentBackendIdentity};
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
 use crate::ai::backend::{AgentBackendEvent, AgentBackendFinishReason};
 use crate::ai::document::ai_document_model::{
@@ -2391,8 +2393,13 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
-        match AgentBackendSelectionModel::selected_or_default(ctx) {
-            AgentBackend::LocalAcp => {
+        let backend_identity = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&request_input.conversation_id)
+            .ok_or_else(|| anyhow!("Tried to send request for a non-existent conversation"))?
+            .backend_identity()
+            .clone();
+        match backend_identity {
+            PersistedAgentBackendIdentity::Acp { .. } => {
                 if !AISettings::as_ref(ctx).is_local_agent_enabled(ctx) {
                     return Err(anyhow!("The local Agent backend is disabled"));
                 }
@@ -2407,7 +2414,7 @@ impl BlocklistAIController {
                     ));
                 }
             }
-            AgentBackend::WarpHosted => {
+            PersistedAgentBackendIdentity::WarpHosted => {
                 if AgentBackend::WarpHosted.availability(ctx)
                     == AgentBackendAvailability::RequiresWarpLogin
                 {
@@ -2690,15 +2697,24 @@ impl BlocklistAIController {
         }
 
         let history_model = BlocklistAIHistoryModel::handle(ctx);
-        if history_model
-            .as_ref(ctx)
-            .conversation(&conversation_id)
-            .is_none()
-        {
-            return Err(anyhow!(
-                "Tried to send a local ACP request for a non-existent conversation"
-            ));
-        }
+        let (agent_id, session_start) = {
+            let conversation = history_model
+                .as_ref(ctx)
+                .conversation(&conversation_id)
+                .ok_or_else(|| anyhow!("The local ACP conversation no longer exists"))?;
+            let (agent_id, saved_session_id) = conversation
+                .backend_identity()
+                .acp_session()
+                .ok_or_else(|| {
+                    anyhow!("The conversation is not assigned to a local ACP backend")
+                })?;
+            // A missing ID means no ACP session was successfully established. This remains
+            // `New` even after a failed first prompt so retrying cannot strand the conversation.
+            let session_start = saved_session_id
+                .map(|session_id| AcpSessionStart::Load(session_id.to_string()))
+                .unwrap_or(AcpSessionStart::New);
+            (agent_id.clone(), session_start)
+        };
         if self
             .in_flight_response_streams
             .has_active_stream_for_conversation(conversation_id, ctx)
@@ -2745,10 +2761,14 @@ impl BlocklistAIController {
 
         let local_stream = ctx.add_model(|ctx| {
             LocalAcpResponseStream::new(
-                response_stream_id.clone(),
-                conversation_id,
-                prompt,
-                working_directory,
+                LocalAcpRequest {
+                    id: response_stream_id.clone(),
+                    conversation_id,
+                    prompt,
+                    working_directory,
+                    agent_id,
+                    session_start,
+                },
                 self.local_acp_sessions.clone(),
                 ctx,
             )
@@ -3033,6 +3053,9 @@ impl BlocklistAIController {
         let conversation_id = match event {
             LocalAcpResponseStreamEvent::Cancelled {
                 conversation_id, ..
+            }
+            | LocalAcpResponseStreamEvent::SessionEstablished {
+                conversation_id, ..
             } => *conversation_id,
             LocalAcpResponseStreamEvent::Backend(_) => {
                 let Some(conversation_id) = BlocklistAIHistoryModel::as_ref(ctx)
@@ -3046,6 +3069,13 @@ impl BlocklistAIController {
         };
 
         match event {
+            LocalAcpResponseStreamEvent::SessionEstablished { session_id, .. } => {
+                BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                    if let Some(conversation) = history.conversation_mut(&conversation_id) {
+                        conversation.set_acp_session_id(session_id.clone(), ctx);
+                    }
+                });
+            }
             LocalAcpResponseStreamEvent::Backend(event) => match event {
                 AgentBackendEvent::TextUpdated(snapshot)
                 | AgentBackendEvent::PlanUpdated(snapshot)

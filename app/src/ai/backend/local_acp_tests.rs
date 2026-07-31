@@ -1,5 +1,32 @@
 use super::*;
 
+#[tokio::test]
+async fn cancellation_before_turn_start_emits_completion_without_launching() {
+    let (events_tx, events_rx) = async_channel::bounded(1);
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let termination_started = Arc::new(AtomicBool::new(false));
+
+    run_turn(RunTurnRequest {
+        conversation_id: AIConversationId::new(),
+        prompt: "ignored".to_string(),
+        working_directory: PathBuf::from("/tmp"),
+        agent_id: AcpAgentId::new("codex"),
+        session_start: AcpSessionStart::New,
+        sessions: AcpSessionRegistry::default(),
+        cancelled,
+        termination_started: termination_started.clone(),
+        events_tx,
+    })
+    .await
+    .expect("pre-start cancellation must not launch an adapter");
+
+    assert!(termination_started.load(Ordering::Acquire));
+    assert!(matches!(
+        events_rx.recv().await,
+        Ok(LocalAcpProducerEvent::CancellationCompleted)
+    ));
+}
+
 #[test]
 fn stale_session_generation_cannot_remove_a_replacement() {
     assert!(generation_is_current(Some(7), 7));
@@ -104,6 +131,7 @@ fn interleaved_tool_activity_starts_a_new_text_snapshot() {
         id: ResponseStreamId::new_for_test(),
         sessions: AcpSessionRegistry::default(),
         cancelled: Arc::new(AtomicBool::new(false)),
+        termination_started: Arc::new(AtomicBool::new(false)),
         cancellation: None,
         cancellation_waiting_for_session: false,
         terminal_event_emitted: false,

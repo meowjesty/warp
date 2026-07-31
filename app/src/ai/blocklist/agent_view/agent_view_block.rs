@@ -340,20 +340,24 @@ impl View for AgentViewEntryBlock {
 
         let conversation_id = self.conversation_id;
         let icon_color = blended_colors::text_sub(theme, theme.background());
-        let fork_button = ConstrainedBox::new(render_agent_view_block_button(
-            Icon::ArrowSplit,
-            icon_color,
-            self.state_handles.fork_button.clone(),
-            appearance,
-            move |ctx, _, _| {
-                ctx.dispatch_typed_action(EnterAgentBlockAction::ForkConversation {
-                    conversation_id,
-                });
-            },
-        ))
-        .with_height(20.)
-        .with_width(20.)
-        .finish();
+        let fork_button = BlocklistAIHistoryModel::as_ref(app)
+            .can_conversation_be_forked(&conversation_id)
+            .then(|| {
+                ConstrainedBox::new(render_agent_view_block_button(
+                    Icon::ArrowSplit,
+                    icon_color,
+                    self.state_handles.fork_button.clone(),
+                    appearance,
+                    move |ctx, _, _| {
+                        ctx.dispatch_typed_action(EnterAgentBlockAction::ForkConversation {
+                            conversation_id,
+                        });
+                    },
+                ))
+                .with_height(20.)
+                .with_width(20.)
+                .finish()
+            });
 
         let open_conversation_button = ConstrainedBox::new(render_agent_view_block_button(
             Icon::ChevronRight,
@@ -370,14 +374,16 @@ impl View for AgentViewEntryBlock {
         .with_width(20.)
         .finish();
 
-        let row = Flex::row()
+        let mut row = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_main_axis_size(MainAxisSize::Max)
             .with_child(Container::new(agent_icon).with_margin_right(8.).finish())
             // Expanded fills all remaining space, pushing buttons to the right.
-            .with_child(Expanded::new(1., title_section.finish()).finish())
-            .with_child(Container::new(fork_button).with_margin_left(8.).finish())
-            .with_child(open_conversation_button);
+            .with_child(Expanded::new(1., title_section.finish()).finish());
+        if let Some(fork_button) = fork_button {
+            row.add_child(Container::new(fork_button).with_margin_left(8.).finish());
+        }
+        row.add_child(open_conversation_button);
 
         let origin = self.origin.clone();
         let entry_block_id = self.view_id;

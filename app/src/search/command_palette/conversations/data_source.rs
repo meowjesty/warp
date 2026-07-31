@@ -206,8 +206,11 @@ impl SyncDataSource for DataSource {
                 if !cfg!(target_family = "wasm")
                     && let Some(conversation) = selected_conversation_in_focused_pane(app)
                 {
-                    // Only surface the fork option if the selected conversation is done.
-                    if conversation.status().is_done() {
+                    // Only surface the fork option if the selected conversation is done and
+                    // Warp can preserve its backend context in the fork.
+                    if conversation.status().is_done()
+                        && conversation.backend_identity().is_warp_hosted()
+                    {
                         results.push(
                             ConversationSearchItem::new(ConversationAction::Fork {
                                 conversation_id: conversation.id(),

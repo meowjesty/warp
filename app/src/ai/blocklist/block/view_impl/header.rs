@@ -13,6 +13,7 @@ use warpui::{AppContext, Element, EntityId, SingletonEntity, ViewHandle};
 use crate::ai::agent::AIAgentExchangeId;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::block::DirectoryContext;
+use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 use crate::ai::blocklist::{
     get_ai_block_overflow_menu_element_position_id, get_attached_blocks_chip_element_position_id,
 };
@@ -106,7 +107,10 @@ pub(super) fn render(props: Props, app: &AppContext) -> Option<Box<dyn Element>>
 
     let mut right_row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
 
-    if FeatureFlag::RevertToCheckpoints.is_enabled() && !props.is_restored {
+    if FeatureFlag::RevertToCheckpoints.is_enabled()
+        && !props.is_restored
+        && BlocklistAIHistoryModel::as_ref(app).can_conversation_be_forked(props.conversation_id)
+    {
         right_row.add_child(
             Container::new(ChildView::new(props.rewind_button).finish())
                 .with_margin_right(4.)

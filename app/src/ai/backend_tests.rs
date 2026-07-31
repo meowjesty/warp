@@ -1,14 +1,30 @@
 use warpui::{App, SingletonEntity as _};
 
 use super::{
-    AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel, BackendUnavailableReason,
+    AcpAgentConfig, AcpAgentId, AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel,
+    BackendUnavailableReason,
 };
 use crate::auth::AuthStateProvider;
 
 #[test]
+fn codex_configuration_has_stable_device_local_identity() {
+    let config = AcpAgentConfig::codex();
+
+    assert_eq!(config.id.as_str(), "codex");
+    assert_eq!(
+        AcpAgentConfig::configured(&config.id)
+            .expect("Codex should be configured")
+            .id,
+        config.id
+    );
+    assert!(AcpAgentConfig::configured(&AcpAgentId::new("unknown")).is_none());
+}
+
+#[test]
 fn local_acp_availability_does_not_depend_on_warp_auth() {
-    let logged_out = AgentBackend::LocalAcp.availability_for_warp_auth(false);
-    let logged_in = AgentBackend::LocalAcp.availability_for_warp_auth(true);
+    let backend = AgentBackend::Acp(AcpAgentConfig::codex().id);
+    let logged_out = backend.availability_for_warp_auth(false);
+    let logged_in = backend.availability_for_warp_auth(true);
 
     assert_eq!(logged_out, logged_in);
     if cfg!(all(not(target_family = "wasm"), feature = "local_fs")) {
@@ -30,7 +46,7 @@ fn logged_out_selection_model_defaults_to_local_acp_when_supported() {
         app.add_singleton_model(AgentBackendSelectionModel::new);
 
         let expected = if cfg!(all(not(target_family = "wasm"), feature = "local_fs")) {
-            AgentBackend::LocalAcp
+            AgentBackend::Acp(AcpAgentConfig::codex().id)
         } else {
             AgentBackend::WarpHosted
         };

@@ -1,13 +1,144 @@
+use std::collections::HashSet;
+use std::iter;
+
+use chrono::Local;
 use warp_multi_agent_api as api;
 
 use super::{ExtractMessagesError, Task};
+use crate::ai::agent::{
+    AIAgentExchange, AIAgentExchangeId, AIAgentOutput, AIAgentOutputStatus, CancellationReason,
+    FinishedAIAgentOutput, Shared,
+};
+use crate::ai::llms::LLMId;
 use crate::test_util::ai_agent_tasks::{
     create_api_subtask, create_api_task, create_message, create_subagent_tool_call_message,
 };
 
 /// Creates a Task backed by server data from the given api::Task.
 fn create_server_task(api_task: api::Task) -> Task {
-    Task::new_restored_root(api_task, std::iter::empty())
+    Task::new_restored_root(api_task, iter::empty())
+}
+
+fn local_exchange(output_status: AIAgentOutputStatus) -> AIAgentExchange {
+    AIAgentExchange {
+        id: AIAgentExchangeId::new(),
+        input: vec![],
+        output_status,
+        added_message_ids: HashSet::new(),
+        start_time: Local::now(),
+        finish_time: None,
+        time_to_first_token_ms: None,
+        working_directory: None,
+        model_id: LLMId::from(""),
+        request_cost: None,
+        coding_model_id: LLMId::from(""),
+        cli_agent_model_id: LLMId::from(""),
+        computer_use_model_id: LLMId::from(""),
+        response_initiator: None,
+    }
+}
+
+fn restore_local_exchange_outcome(
+    persisted_status: AIAgentOutputStatus,
+    reconstructed_output: Option<Shared<AIAgentOutput>>,
+) -> AIAgentOutputStatus {
+    let task = Task::new_restored_root(
+        create_api_task("local-task", vec![]),
+        iter::once(local_exchange(persisted_status)),
+    );
+    let persisted_task = task.source_for_local_persistence();
+    let restored = Task::new_restored_root(
+        persisted_task,
+        iter::once(local_exchange(AIAgentOutputStatus::Streaming {
+            output: reconstructed_output,
+        })),
+    );
+
+    restored
+        .exchanges()
+        .next()
+        .expect("restored local exchange")
+        .output_status
+        .clone()
+}
+
+#[test]
+fn optimistic_local_root_persists_updated_description() {
+    let mut task = Task::new_optimistic_root();
+    task.update_description("Renamed local conversation".to_string());
+
+    assert_eq!(task.description(), "Renamed local conversation");
+    assert_eq!(
+        task.source_for_local_persistence().description,
+        "Renamed local conversation"
+    );
+}
+
+#[test]
+fn failed_local_exchange_with_partial_output_restores_as_error() {
+    let partial_output = Shared::new(AIAgentOutput::default());
+    let status = restore_local_exchange_outcome(
+        AIAgentOutputStatus::Finished {
+            finished_output: FinishedAIAgentOutput::Error {
+                output: Some(partial_output.clone()),
+                error: crate::ai::agent::RenderableAIError::other("adapter failed", true),
+            },
+        },
+        Some(partial_output),
+    );
+
+    assert!(matches!(
+        status,
+        AIAgentOutputStatus::Finished {
+            finished_output: FinishedAIAgentOutput::Error {
+                output: Some(_),
+                ..
+            }
+        }
+    ));
+}
+
+#[test]
+fn cancelled_local_exchange_with_partial_output_restores_as_cancelled() {
+    let partial_output = Shared::new(AIAgentOutput::default());
+    let status = restore_local_exchange_outcome(
+        AIAgentOutputStatus::Finished {
+            finished_output: FinishedAIAgentOutput::Cancelled {
+                output: Some(partial_output.clone()),
+                reason: CancellationReason::UserCommandExecuted,
+            },
+        },
+        Some(partial_output),
+    );
+
+    assert!(matches!(
+        status,
+        AIAgentOutputStatus::Finished {
+            finished_output: FinishedAIAgentOutput::Cancelled {
+                output: Some(_),
+                reason: CancellationReason::ManuallyCancelled,
+            }
+        }
+    ));
+}
+
+#[test]
+fn successful_local_exchange_without_output_restores_as_success() {
+    let status = restore_local_exchange_outcome(
+        AIAgentOutputStatus::Finished {
+            finished_output: FinishedAIAgentOutput::Success {
+                output: Shared::new(AIAgentOutput::default()),
+            },
+        },
+        None,
+    );
+
+    assert!(matches!(
+        status,
+        AIAgentOutputStatus::Finished {
+            finished_output: FinishedAIAgentOutput::Success { .. }
+        }
+    ));
 }
 
 // =============================================================================

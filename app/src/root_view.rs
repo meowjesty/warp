@@ -39,7 +39,7 @@ use warpui::{
 
 use crate::ai::AIRequestUsageModel;
 use crate::ai::agent::api::ServerConversationToken;
-use crate::ai::backend::{AgentBackend, AgentBackendAvailability};
+use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendAvailability};
 use crate::ai::blocklist::SerializedBlockListItem;
 use crate::ai::llms::{LLMPreferences, LLMPreferencesEvent};
 use crate::ai::onboarding::{build_onboarding_models, current_onboarding_auth_state};
@@ -1874,7 +1874,8 @@ impl RootView {
                     let should_show_pre_login_onboarding = pre_login_onboarding_enabled
                         && FeatureFlag::AgentOnboarding.is_enabled()
                         && !has_completed_local_onboarding;
-                    let local_backend_availability = AgentBackend::LocalAcp.availability(ctx);
+                    let local_backend_availability =
+                        AgentBackend::Acp(AcpAgentConfig::codex().id).availability(ctx);
                     if should_show_pre_login_onboarding {
                         let workspace_args_box: Box<WorkspaceArgs> = workspace_args.into();
                         let onboarding_view = Self::create_agent_onboarding_view(ctx);
@@ -4131,7 +4132,7 @@ impl AuthOnboardingState {
                 // No workspace to clean up for onboarding/login slide state
             }
             AuthOnboardingState::Terminal(workspace) => {
-                if AgentBackend::LocalAcp.availability(ctx)
+                if AgentBackend::Acp(AcpAgentConfig::codex().id).availability(ctx)
                     == AgentBackendAvailability::LocalAvailable
                 {
                     workspace.update(ctx, |workspace, ctx| {

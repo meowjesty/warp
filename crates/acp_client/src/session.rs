@@ -5,10 +5,10 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientRequest, ContentBlock, ErrorCode, ExtRequest, Implementation,
-    InitializeRequest, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolKind,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, PlanEntryPriority, PlanEntryStatus,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, ConnectionTo};
 use futures::FutureExt;
@@ -31,6 +31,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 pub struct AcpTimeouts {
     pub initialize: Duration,
     pub authentication: Duration,
+    /// Maximum time to create or load the conversation session.
     pub new_session: Duration,
     pub prompt: Duration,
     pub cancellation_grace: Duration,
@@ -56,8 +57,17 @@ pub struct AcpLaunchConfig {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub session_start: AcpSessionStart,
     pub query_authentication_status: bool,
     pub timeouts: AcpTimeouts,
+}
+
+/// Whether an ACP actor should create a new session or resume an existing one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AcpSessionStart {
+    #[default]
+    New,
+    Load(String),
 }
 
 impl AcpLaunchConfig {
@@ -66,6 +76,7 @@ impl AcpLaunchConfig {
             executable: executable.into(),
             args: Vec::new(),
             cwd: cwd.into(),
+            session_start: AcpSessionStart::New,
             query_authentication_status: true,
             timeouts: AcpTimeouts::default(),
         }
@@ -96,6 +107,7 @@ pub struct AcpSessionLaunch {
 pub struct AcpSessionHandle {
     commands: async_channel::Sender<Command>,
     termination: async_channel::Sender<TerminationRequest>,
+    shared: Arc<Mutex<SharedState>>,
 }
 
 /// Ordered receiver for one ACP turn. Normal updates are bounded separately
@@ -206,6 +218,7 @@ impl AcpConversationSession {
             handle: AcpSessionHandle {
                 commands: commands_tx,
                 termination: termination_tx,
+                shared,
             },
             ready: ready_rx,
         })
@@ -243,6 +256,15 @@ impl AcpSessionLaunch {
 }
 
 impl AcpSessionHandle {
+    /// Returns the opaque ACP session ID after startup has completed successfully.
+    pub fn session_id(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .expect("ACP session state mutex poisoned")
+            .session_id
+            .clone()
+    }
+
     pub async fn prompt(&self, prompt: impl Into<String>) -> Result<AcpTurnEvents, AcpError> {
         let (updates_tx, updates_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
         let (terminal_tx, terminal_rx) = async_channel::bounded(1);
@@ -312,6 +334,7 @@ struct ActiveTurn {
 
 #[derive(Default)]
 struct SharedState {
+    session_id: Option<String>,
     active: Option<ActiveTurn>,
     termination_ack: Option<async_channel::Sender<Result<(), AcpError>>>,
     deferred_terminal: Option<AcpTurnEvent>,
@@ -418,12 +441,10 @@ async fn run_connection(
     .await?;
 
     if initialize.protocol_version != ProtocolVersion::V1 {
-        let error = AcpError::new(
+        return Err(AcpError::new(
             AcpErrorKind::Initialize,
             "the ACP adapter selected an unsupported protocol version",
-        );
-        let _ = ready.send(Err(error.clone())).await;
-        return Err(error);
+        ));
     }
 
     if config.query_authentication_status {
@@ -436,18 +457,44 @@ async fn run_connection(
         .await?;
     }
 
-    let session = with_timeout(
-        connection
-            .send_request(NewSessionRequest::new(cwd))
-            .block_task(),
-        config.timeouts.new_session,
-        AcpError::timeout("session creation"),
-        AcpError::new_session(),
-        &termination,
-        &shared,
-    )
-    .await?;
-    let session_id = session.session_id;
+    let session_id = match &config.session_start {
+        AcpSessionStart::New => {
+            with_timeout(
+                connection
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task(),
+                config.timeouts.new_session,
+                AcpError::timeout("session creation"),
+                AcpError::new_session(),
+                &termination,
+                &shared,
+            )
+            .await?
+            .session_id
+        }
+        AcpSessionStart::Load(session_id) => {
+            if !initialize.agent_capabilities.load_session {
+                return Err(AcpError::load_session_unsupported());
+            }
+            let session_id: SessionId = session_id.clone().into();
+            with_timeout(
+                connection
+                    .send_request(LoadSessionRequest::new(session_id.clone(), cwd))
+                    .block_task(),
+                config.timeouts.new_session,
+                AcpError::timeout("session loading"),
+                AcpError::load_session(),
+                &termination,
+                &shared,
+            )
+            .await?;
+            session_id
+        }
+    };
+    shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .session_id = Some(session_id.to_string());
     let _ = ready.send(Ok(())).await;
     let controls = ControlReceivers {
         commands: &commands,

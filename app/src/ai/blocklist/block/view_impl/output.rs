@@ -3604,7 +3604,14 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
     }
 
     #[cfg(not(target_family = "wasm"))]
-    if !props.is_conversation_transcript_viewer {
+    if !props.is_conversation_transcript_viewer
+        && props
+            .model
+            .conversation_id(app)
+            .is_none_or(|conversation_id| {
+                BlocklistAIHistoryModel::as_ref(app).can_conversation_be_forked(&conversation_id)
+            })
+    {
         let fork_button_tooltip = fork_button_action(
             props.model.conversation_id(app),
             props.is_cloud_agent_context,

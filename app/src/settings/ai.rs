@@ -2187,7 +2187,7 @@ impl AISettings {
 
         match AgentBackendSelectionModel::selected_or_default(app) {
             AgentBackend::WarpHosted => self.is_any_ai_enabled(app),
-            AgentBackend::LocalAcp => self.is_local_agent_enabled(app),
+            AgentBackend::Acp(_) => self.is_local_agent_enabled(app),
         }
     }
 

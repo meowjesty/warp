@@ -39,6 +39,7 @@ use crate::ai::agent::{
     RenderableAIError, RequestCost, Suggestions,
 };
 use crate::ai::artifacts::Artifact;
+use crate::ai::backend::{AgentBackendSelectionModel, PersistedAgentBackendIdentity};
 use crate::ai::document::ai_document_model::AIDocumentModel;
 use crate::input_suggestions::HistoryOrder;
 use crate::persistence::ModelEvent;
@@ -82,6 +83,10 @@ pub struct AIConversationMetadata {
 
     pub server_conversation_token: Option<ServerConversationToken>,
 
+    /// Backend captured when the conversation was created. This remains available
+    /// for historical rows before the full conversation is loaded.
+    pub backend_identity: PersistedAgentBackendIdentity,
+
     /// Whether the full conversation data exists in the local database.
     /// false = must be fetched from server
     /// true = exists in local DB and can be fetched from there, even if it also exists in server
@@ -115,8 +120,8 @@ impl From<&AIConversation> for AIConversationMetadata {
         let title = conversation.title().unwrap_or_default().to_string();
         let initial_query: String = conversation.initial_query().unwrap_or_default();
         let server_conversation_token = conversation.server_conversation_token().cloned();
-        let has_cloud_data =
-            conversation.server_metadata().is_some() || server_conversation_token.is_some();
+        let has_cloud_data = conversation.backend_identity().is_warp_hosted()
+            && (conversation.server_metadata().is_some() || server_conversation_token.is_some());
 
         let last_modified_at = conversation
             .latest_exchange()
@@ -131,6 +136,7 @@ impl From<&AIConversation> for AIConversationMetadata {
             initial_working_directory: conversation.initial_working_directory(),
             credits_spent: Some(conversation.credits_spent()),
             server_conversation_token,
+            backend_identity: conversation.backend_identity().clone(),
             has_local_data: true,
             has_cloud_data,
             artifacts: conversation.artifacts().to_vec(),
@@ -176,6 +182,7 @@ impl AIConversationMetadata {
             initial_working_directory,
             credits_spent,
             server_conversation_token,
+            backend_identity: PersistedAgentBackendIdentity::WarpHosted,
             has_local_data: false,
             has_cloud_data: true, // Server metadata implies cloud data exists
             artifacts,
@@ -859,6 +866,10 @@ impl BlocklistAIHistoryModel {
                 return false;
             };
 
+            if !conversation.backend_identity().is_warp_hosted() {
+                return false;
+            }
+
             let old_token = conversation.server_conversation_token().cloned();
             if old_token.as_ref() == Some(&new_token) {
                 return false;
@@ -1280,8 +1291,20 @@ impl BlocklistAIHistoryModel {
         is_cli_agent_transcript: bool,
         ctx: &mut ModelContext<Self>,
     ) -> AIConversationId {
-        let mut new_conversation =
-            AIConversation::new(is_viewing_shared_session, is_cli_agent_transcript);
+        let backend_identity = if is_viewing_shared_session || is_cli_agent_transcript {
+            PersistedAgentBackendIdentity::WarpHosted
+        } else if ctx.has_singleton_model::<AgentBackendSelectionModel>() {
+            AgentBackendSelectionModel::as_ref(ctx)
+                .selected()
+                .persisted_identity()
+        } else {
+            PersistedAgentBackendIdentity::WarpHosted
+        };
+        let mut new_conversation = AIConversation::new_with_backend(
+            is_viewing_shared_session,
+            is_cli_agent_transcript,
+            backend_identity,
+        );
         if is_autoexecute_override {
             new_conversation.toggle_autoexecute_override();
         }
@@ -1627,6 +1650,11 @@ impl BlocklistAIHistoryModel {
         title_override: Option<&str>,
         app: &AppContext,
     ) -> Result<AIConversation, anyhow::Error> {
+        if !source_conversation.backend_identity().is_warp_hosted() {
+            return Err(anyhow!(
+                "Local ACP conversations cannot be forked until context import is supported"
+            ));
+        }
         let tasks: Vec<warp_multi_agent_api::Task> = source_conversation
             .all_tasks()
             .filter_map(|t| t.source().cloned())
@@ -1671,6 +1699,7 @@ impl BlocklistAIHistoryModel {
 
         let conversation_data = AgentConversationData {
             server_conversation_token: None,
+            backend_identity: source_conversation.backend_identity().for_fork(),
             conversation_usage_metadata: Some(source_conversation.usage_metadata()),
             reverted_action_ids,
             forked_from_server_conversation_token: source_conversation
@@ -1726,6 +1755,11 @@ impl BlocklistAIHistoryModel {
         title_override: Option<&str>,
         app: &AppContext,
     ) -> Result<AIConversation, anyhow::Error> {
+        if !source_conversation.backend_identity().is_warp_hosted() {
+            return Err(anyhow!(
+                "Local ACP conversations cannot be forked until context import is supported"
+            ));
+        }
         let conversation = source_conversation;
 
         let exchanges_by_task: Vec<(TaskId, Vec<&AIAgentExchange>)> =
@@ -1849,6 +1883,7 @@ impl BlocklistAIHistoryModel {
         // be recomputed based on the retained exchanges in a follow-up.
         let conversation_data = AgentConversationData {
             server_conversation_token: None,
+            backend_identity: conversation.backend_identity().for_fork(),
             conversation_usage_metadata: None,
             reverted_action_ids,
             forked_from_server_conversation_token: conversation
@@ -2597,6 +2632,17 @@ impl BlocklistAIHistoryModel {
             .is_some()
     }
 
+    /// Returns whether Warp can preserve provider context when forking this conversation.
+    pub fn can_conversation_be_forked(&self, conversation_id: &AIConversationId) -> bool {
+        self.conversation(conversation_id)
+            .map(|conversation| conversation.backend_identity().is_warp_hosted())
+            .or_else(|| {
+                self.get_conversation_metadata(conversation_id)
+                    .map(|metadata| metadata.backend_identity.is_warp_hosted())
+            })
+            .unwrap_or(true)
+    }
+
     /// Returns the server conversation metadata, used by the sharing dialog.
     ///
     /// This checks:
@@ -2876,6 +2922,7 @@ fn merged_remote_child_placeholder_conversation_data(
         server_conversation_token: cloud_conversation
             .server_conversation_token()
             .map(|t| t.as_str().to_string()),
+        backend_identity: PersistedAgentBackendIdentity::WarpHosted,
         conversation_usage_metadata: Some(cloud_conversation.usage_metadata()),
         forked_from_server_conversation_token: cloud_conversation
             .forked_from_server_conversation_token()

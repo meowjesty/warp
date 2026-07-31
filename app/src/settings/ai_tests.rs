@@ -936,7 +936,7 @@ fn test_voice_input_languages_includes_common_languages() {
 }
 #[test]
 fn selected_backend_enablement_distinguishes_hosted_and_local_settings() {
-    use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel};
+    use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendSelectionModel};
 
     App::test((), |mut app| async move {
         initialize_settings_for_tests(&mut app);
@@ -953,7 +953,7 @@ fn selected_backend_enablement_distinguishes_hosted_and_local_settings() {
         });
 
         AgentBackendSelectionModel::handle(&app).update(&mut app, |selection, ctx| {
-            selection.set_selected(AgentBackend::LocalAcp, ctx);
+            selection.set_selected(AgentBackend::Acp(AcpAgentConfig::codex().id), ctx);
         });
         AISettings::handle(&app).read(&app, |settings, ctx| {
             assert!(settings.is_selected_agent_backend_enabled(ctx));

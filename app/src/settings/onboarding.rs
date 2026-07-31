@@ -5,7 +5,7 @@ use warp_core::features::FeatureFlag;
 use warp_errors::report_if_error;
 use warpui::{AppContext, SingletonEntity as _};
 
-use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel};
+use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendSelectionModel};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::execution_profiles::{ActionPermission, WriteToPtyPermission};
 use crate::drive::settings::WarpDriveSettings;
@@ -155,7 +155,7 @@ fn apply_backend_selection(selected_settings: &SelectedSettings, app: &mut AppCo
 
     let backend = match ai_setup_choice {
         onboarding::AiSetupChoice::WarpAgent => AgentBackend::WarpHosted,
-        onboarding::AiSetupChoice::Codex => AgentBackend::LocalAcp,
+        onboarding::AiSetupChoice::Codex => AgentBackend::Acp(AcpAgentConfig::codex().id),
         onboarding::AiSetupChoice::ThirdParty => return,
     };
     AgentBackendSelectionModel::handle(app).update(app, |selection, ctx| {

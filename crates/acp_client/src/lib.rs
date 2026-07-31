@@ -32,8 +32,8 @@ pub use event::{
 use serde::Serialize;
 use serde_json::json;
 pub use session::{
-    AcpConversationSession, AcpLaunchConfig, AcpSessionHandle, AcpSessionLaunch, AcpTimeouts,
-    AcpTurnEvents,
+    AcpConversationSession, AcpLaunchConfig, AcpSessionHandle, AcpSessionLaunch, AcpSessionStart,
+    AcpTimeouts, AcpTurnEvents,
 };
 
 /// How the compatibility probe answers an ACP permission request.

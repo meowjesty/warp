@@ -2,20 +2,58 @@ mod event;
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
 pub(crate) mod local_acp;
 
+use std::path::PathBuf;
+
 pub(crate) use event::{
     AgentBackendContentSnapshot, AgentBackendEvent, AgentBackendFinishReason, AgentBackendUsage,
 };
+pub use persistence::model::{AcpAgentId, PersistedAgentBackendIdentity};
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use crate::auth::AuthStateProvider;
 
+pub const CODEX_ACP_AGENT_ID: &str = "codex";
+
 /// Agent implementations that can power the native Agent surface.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentBackend {
     /// Warp's hosted Agent service.
     WarpHosted,
     /// A locally launched Agent Client Protocol adapter.
-    LocalAcp,
+    Acp(AcpAgentId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcpWorkingDirectoryPolicy {
+    ActiveTerminal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AcpAgentConfig {
+    pub id: AcpAgentId,
+    pub display_name: String,
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub allowed_mcp_server_ids: Vec<String>,
+    pub working_directory_policy: AcpWorkingDirectoryPolicy,
+}
+
+impl AcpAgentConfig {
+    pub fn codex() -> Self {
+        Self {
+            id: AcpAgentId::new(CODEX_ACP_AGENT_ID),
+            display_name: "Codex".to_string(),
+            executable: PathBuf::from("codex-acp"),
+            args: Vec::new(),
+            allowed_mcp_server_ids: Vec::new(),
+            working_directory_policy: AcpWorkingDirectoryPolicy::ActiveTerminal,
+        }
+    }
+
+    pub fn configured(agent_id: &AcpAgentId) -> Option<Self> {
+        let config = Self::codex();
+        (config.id == *agent_id).then_some(config)
+    }
 }
 
 /// Why an Agent backend cannot currently be selected.
@@ -35,27 +73,37 @@ pub enum AgentBackendAvailability {
 }
 
 impl AgentBackend {
-    pub fn availability(self, ctx: &AppContext) -> AgentBackendAvailability {
+    pub fn availability(&self, ctx: &AppContext) -> AgentBackendAvailability {
         let has_warp_account = !AuthStateProvider::as_ref(ctx)
             .get()
             .is_anonymous_or_logged_out();
         self.availability_for_warp_auth(has_warp_account)
     }
 
-    fn availability_for_warp_auth(self, has_warp_account: bool) -> AgentBackendAvailability {
+    fn availability_for_warp_auth(&self, has_warp_account: bool) -> AgentBackendAvailability {
         match self {
             AgentBackend::WarpHosted if has_warp_account => {
                 AgentBackendAvailability::HostedAvailable
             }
             AgentBackend::WarpHosted => AgentBackendAvailability::RequiresWarpLogin,
-            AgentBackend::LocalAcp
+            AgentBackend::Acp(_)
                 if cfg!(all(not(target_family = "wasm"), feature = "local_fs")) =>
             {
                 AgentBackendAvailability::LocalAvailable
             }
-            AgentBackend::LocalAcp => AgentBackendAvailability::Unavailable(
+            AgentBackend::Acp(_) => AgentBackendAvailability::Unavailable(
                 BackendUnavailableReason::LocalProcessesUnsupported,
             ),
+        }
+    }
+
+    pub fn persisted_identity(&self) -> PersistedAgentBackendIdentity {
+        match self {
+            Self::WarpHosted => PersistedAgentBackendIdentity::WarpHosted,
+            Self::Acp(agent_id) => PersistedAgentBackendIdentity::Acp {
+                agent_id: agent_id.clone(),
+                session_id: None,
+            },
         }
     }
 }
@@ -65,7 +113,7 @@ pub enum AgentBackendSelectionEvent {
     Changed,
 }
 
-/// Surface-scoped backend choice. Conversation-level persistence is added in Phase 3.
+/// Surface-scoped backend choice used only when creating a new conversation.
 pub struct AgentBackendSelectionModel {
     selected: AgentBackend,
 }
@@ -78,7 +126,7 @@ impl AgentBackendSelectionModel {
     }
 
     pub fn selected(&self) -> AgentBackend {
-        self.selected
+        self.selected.clone()
     }
 
     pub fn set_selected(&mut self, selected: AgentBackend, ctx: &mut ModelContext<Self>) {
@@ -92,11 +140,12 @@ impl AgentBackendSelectionModel {
     }
 
     fn default_backend(ctx: &AppContext) -> AgentBackend {
+        let local_backend = AgentBackend::Acp(AcpAgentConfig::codex().id);
         let local_available =
-            AgentBackend::LocalAcp.availability(ctx) == AgentBackendAvailability::LocalAvailable;
+            local_backend.availability(ctx) == AgentBackendAvailability::LocalAvailable;
         let logged_in = AuthStateProvider::as_ref(ctx).get().is_logged_in();
         if !logged_in && local_available {
-            AgentBackend::LocalAcp
+            local_backend
         } else {
             AgentBackend::WarpHosted
         }

@@ -8,6 +8,8 @@ pub enum AcpErrorKind {
     Initialize,
     Authentication,
     NewSession,
+    LoadSession,
+    LoadSessionUnsupported,
     Prompt,
     Protocol,
     Timeout,
@@ -56,6 +58,17 @@ impl AcpError {
 
     pub(crate) fn new_session() -> Self {
         Self::new(AcpErrorKind::NewSession, "failed to create an ACP session")
+    }
+
+    pub(crate) fn load_session() -> Self {
+        Self::new(AcpErrorKind::LoadSession, "failed to load the ACP session")
+    }
+
+    pub(crate) fn load_session_unsupported() -> Self {
+        Self::new(
+            AcpErrorKind::LoadSessionUnsupported,
+            "the ACP adapter cannot resume saved sessions",
+        )
     }
 
     pub(crate) fn prompt() -> Self {

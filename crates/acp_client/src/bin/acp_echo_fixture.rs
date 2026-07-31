@@ -26,6 +26,8 @@ enum Behavior {
     HangOnInitialize,
     HangOnAuthentication,
     HangOnNewSession,
+    NoLoadCapability,
+    FailOnLoad,
     HangOnPrompt,
 }
 
@@ -83,7 +85,10 @@ async fn main() -> Result<()> {
                     future::pending::<()>().await;
                 }
                 let result = InitializeResponse::new(ProtocolVersion::V1)
-                    .agent_capabilities(AgentCapabilities::new().load_session(true))
+                    .agent_capabilities(
+                        AgentCapabilities::new()
+                            .load_session(!matches!(args.behavior, Behavior::NoLoadCapability)),
+                    )
                     .agent_info(Implementation::new("warp-acp-echo-fixture", "0.1.0"));
                 write_response(&mut writer, required_id(id, method)?, result).await?;
             }
@@ -110,6 +115,20 @@ async fn main() -> Result<()> {
                 .await?;
             }
             "session/load" => {
+                if message.pointer("/params/sessionId").and_then(Value::as_str) != Some(SESSION_ID)
+                {
+                    bail!("fixture received an unexpected session ID");
+                }
+                if matches!(args.behavior, Behavior::FailOnLoad) {
+                    write_error(
+                        &mut writer,
+                        required_id(id, method)?,
+                        -32000,
+                        "fixture load failure",
+                    )
+                    .await?;
+                    continue;
+                }
                 write_session_update(
                     &mut writer,
                     SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
@@ -128,7 +147,7 @@ async fn main() -> Result<()> {
                 write_response(&mut writer, required_id(id, method)?, json!({})).await?;
             }
             "session/prompt" => match args.behavior {
-                Behavior::Normal => {
+                Behavior::Normal | Behavior::NoLoadCapability => {
                     handle_prompt(&message, required_id(id, method)?, &mut lines, &mut writer)
                         .await?;
                 }
@@ -141,7 +160,8 @@ async fn main() -> Result<()> {
                 Behavior::HangOnPrompt => future::pending::<()>().await,
                 Behavior::HangOnInitialize
                 | Behavior::HangOnAuthentication
-                | Behavior::HangOnNewSession => {
+                | Behavior::HangOnNewSession
+                | Behavior::FailOnLoad => {
                     bail!("handshake-only fixture behavior reached session/prompt")
                 }
             },
@@ -377,6 +397,26 @@ async fn write_response(
             "jsonrpc": "2.0",
             "id": id,
             "result": result,
+        }),
+    )
+    .await
+}
+
+async fn write_error(
+    writer: &mut BufWriter<Stdout>,
+    id: Value,
+    code: i64,
+    message: &str,
+) -> Result<()> {
+    write_json(
+        writer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message,
+            },
         }),
     )
     .await

@@ -5,15 +5,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use acp_client::{
     AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPlan,
-    AcpPlanPriority, AcpPlanStatus, AcpSessionHandle, AcpToolCallUpdate, AcpToolContent,
-    AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent,
+    AcpPlanPriority, AcpPlanStatus, AcpSessionHandle, AcpSessionStart, AcpToolCallUpdate,
+    AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent,
 };
 use anyhow::{Context as _, anyhow};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use parking_lot::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 use warpui::{Entity, ModelContext, SingletonEntity};
 
 use super::{
-    AgentBackendContentSnapshot, AgentBackendEvent, AgentBackendFinishReason, AgentBackendUsage,
+    AcpAgentConfig, AcpAgentId, AgentBackendContentSnapshot, AgentBackendEvent,
+    AgentBackendFinishReason, AgentBackendUsage,
 };
 use crate::ai::agent::CancellationReason;
 use crate::ai::agent::conversation::AIConversationId;
@@ -21,15 +24,32 @@ use crate::ai::blocklist::history_model::BlocklistAIHistoryEvent;
 use crate::ai::blocklist::{BlocklistAIHistoryModel, ResponseStreamId};
 
 const LOCAL_ACP_DEV_OPT_IN: &str = "WARP_ENABLE_LOCAL_ACP";
-const DEFAULT_ACP_COMMAND: &str = "codex-acp";
-const DEFAULT_ACP_ARGS: &[&str] = &[];
+
 const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 64;
 const PLAN_MESSAGE_ID: &str = "local-acp:plan";
+
+type SharedTermination = Shared<BoxFuture<'static, Result<(), acp_client::AcpError>>>;
 
 #[derive(Clone)]
 struct ManagedAcpSession {
     generation: u64,
     handle: AcpSessionHandle,
+    termination: Arc<AsyncMutex<Option<SharedTermination>>>,
+}
+
+impl ManagedAcpSession {
+    async fn terminate(&self) -> Result<(), acp_client::AcpError> {
+        let termination = {
+            let mut termination = self.termination.lock().await;
+            termination
+                .get_or_insert_with(|| {
+                    let handle = self.handle.clone();
+                    async move { handle.shutdown().await }.boxed().shared()
+                })
+                .clone()
+        };
+        termination.await
+    }
 }
 
 #[derive(Default)]
@@ -63,6 +83,7 @@ impl AcpSessionRegistry {
         let session = ManagedAcpSession {
             generation: state.next_generation,
             handle: launch.handle(),
+            termination: Arc::new(AsyncMutex::new(None)),
         };
         state.next_generation = state.next_generation.wrapping_add(1);
         state.sessions.insert(conversation_id, session.clone());
@@ -78,14 +99,6 @@ impl AcpSessionRegistry {
         if generation_is_current(current_generation, generation) {
             state.sessions.remove(&conversation_id);
         }
-    }
-
-    fn remove(&self, conversation_id: AIConversationId) -> Option<AcpSessionHandle> {
-        self.state
-            .lock()
-            .sessions
-            .remove(&conversation_id)
-            .map(|session| session.handle)
     }
 }
 
@@ -135,14 +148,18 @@ impl AcpSessionManager {
         conversation_id: AIConversationId,
         ctx: &mut ModelContext<Self>,
     ) {
-        let Some(session) = self.sessions.remove(conversation_id) else {
+        let Some(session) = self.sessions.current(conversation_id) else {
             return;
         };
-        ctx.background_executor()
-            .spawn(async move {
-                let _ = session.shutdown().await;
-            })
-            .detach();
+        let generation = session.generation;
+        let _ = ctx.spawn(
+            async move { session.terminate().await },
+            move |manager, _, _| {
+                manager
+                    .sessions
+                    .remove_if_current(conversation_id, generation);
+            },
+        );
     }
 }
 
@@ -155,10 +172,22 @@ impl SingletonEntity for AcpSessionManager {}
 #[derive(Clone, Debug)]
 pub(crate) enum LocalAcpResponseStreamEvent {
     Backend(AgentBackendEvent),
+    SessionEstablished {
+        conversation_id: AIConversationId,
+        session_id: String,
+    },
     Cancelled {
         reason: CancellationReason,
         conversation_id: AIConversationId,
     },
+}
+
+#[derive(Debug)]
+enum LocalAcpProducerEvent {
+    Turn(AcpTurnEvent),
+    SessionEstablished(String),
+    CancellationCompleted,
+    CancellationFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,10 +205,32 @@ struct ToolCallSnapshot {
     locations: Vec<AcpToolLocation>,
 }
 
+pub(crate) struct LocalAcpRequest {
+    pub id: ResponseStreamId,
+    pub conversation_id: AIConversationId,
+    pub prompt: String,
+    pub working_directory: PathBuf,
+    pub agent_id: AcpAgentId,
+    pub session_start: AcpSessionStart,
+}
+
+struct RunTurnRequest {
+    conversation_id: AIConversationId,
+    prompt: String,
+    working_directory: PathBuf,
+    agent_id: AcpAgentId,
+    session_start: AcpSessionStart,
+    sessions: AcpSessionRegistry,
+    cancelled: Arc<AtomicBool>,
+    termination_started: Arc<AtomicBool>,
+    events_tx: async_channel::Sender<LocalAcpProducerEvent>,
+}
+
 pub(crate) struct LocalAcpResponseStream {
     id: ResponseStreamId,
     sessions: AcpSessionRegistry,
     cancelled: Arc<AtomicBool>,
+    termination_started: Arc<AtomicBool>,
     cancellation: Option<(CancellationReason, AIConversationId)>,
     cancellation_waiting_for_session: bool,
     terminal_event_emitted: bool,
@@ -191,43 +242,68 @@ pub(crate) struct LocalAcpResponseStream {
 
 impl LocalAcpResponseStream {
     pub(crate) fn new(
-        id: ResponseStreamId,
-        conversation_id: AIConversationId,
-        prompt: String,
-        working_directory: PathBuf,
+        request: LocalAcpRequest,
         sessions: AcpSessionRegistry,
         ctx: &mut ModelContext<Self>,
     ) -> Self {
+        let LocalAcpRequest {
+            id,
+            conversation_id,
+            prompt,
+            working_directory,
+            agent_id,
+            session_start,
+        } = request;
         let cancelled = Arc::new(AtomicBool::new(false));
         let producer_cancelled = cancelled.clone();
+        let termination_started = Arc::new(AtomicBool::new(false));
+        let producer_termination_started = termination_started.clone();
         let producer_sessions = sessions.clone();
         let (events_tx, events_rx) = async_channel::bounded(LOCAL_EVENT_CHANNEL_CAPACITY);
         let background = ctx.background_executor();
 
         background
             .spawn(async move {
-                let result = run_turn(
+                let result = run_turn(RunTurnRequest {
                     conversation_id,
                     prompt,
                     working_directory,
-                    producer_sessions,
-                    producer_cancelled,
-                    events_tx.clone(),
-                )
+                    agent_id,
+                    session_start,
+                    sessions: producer_sessions,
+                    cancelled: producer_cancelled.clone(),
+                    termination_started: producer_termination_started.clone(),
+                    events_tx: events_tx.clone(),
+                })
                 .await;
                 if let Err(error) = result {
-                    let _ = events_tx
-                        .send(AcpTurnEvent::Failed(acp_client::AcpTurnFailure {
-                            message: error.to_string(),
-                        }))
-                        .await;
+                    if producer_cancelled.load(Ordering::Acquire) {
+                        if producer_termination_started
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let _ = events_tx
+                                .send(LocalAcpProducerEvent::CancellationCompleted)
+                                .await;
+                        }
+                    } else {
+                        let _ = events_tx
+                            .send(LocalAcpProducerEvent::Turn(AcpTurnEvent::Failed(
+                                acp_client::AcpTurnFailure {
+                                    message: error.to_string(),
+                                },
+                            )))
+                            .await;
+                    }
                 }
             })
             .detach();
 
         ctx.spawn_stream_local(
             events_rx,
-            |stream, event, ctx| stream.handle_acp_event(event, ctx),
+            move |stream, event, ctx| {
+                stream.handle_producer_event(conversation_id, event, ctx);
+            },
             |stream, ctx| {
                 if stream.terminal_event_emitted {
                     return;
@@ -251,6 +327,7 @@ impl LocalAcpResponseStream {
             id,
             sessions,
             cancelled,
+            termination_started,
             cancellation: None,
             cancellation_waiting_for_session: false,
             terminal_event_emitted: false,
@@ -277,11 +354,16 @@ impl LocalAcpResponseStream {
 
         self.cancelled.store(true, Ordering::Release);
         self.cancellation = Some((reason, conversation_id));
-        if let Some(session) = self.sessions.current(conversation_id) {
+        self.cancellation_waiting_for_session = true;
+        if let Some(session) = self.sessions.current(conversation_id)
+            && self
+                .termination_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             let generation = session.generation;
-            self.cancellation_waiting_for_session = true;
             let _ = ctx.spawn(
-                async move { session.handle.cancel().await },
+                async move { session.terminate().await },
                 move |stream, result, ctx| {
                     stream
                         .sessions
@@ -305,11 +387,44 @@ impl LocalAcpResponseStream {
         }
     }
 
+    fn handle_producer_event(
+        &mut self,
+        conversation_id: AIConversationId,
+        event: LocalAcpProducerEvent,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        match event {
+            LocalAcpProducerEvent::Turn(event) => self.handle_acp_event(event, ctx),
+            LocalAcpProducerEvent::SessionEstablished(session_id) => {
+                if !self.cancelled.load(Ordering::Acquire) {
+                    ctx.emit(LocalAcpResponseStreamEvent::SessionEstablished {
+                        conversation_id,
+                        session_id,
+                    });
+                }
+            }
+            LocalAcpProducerEvent::CancellationCompleted => {
+                self.cancellation_waiting_for_session = false;
+                self.emit_cancellation(ctx);
+            }
+            LocalAcpProducerEvent::CancellationFailed => {
+                self.cancellation_waiting_for_session = false;
+                self.cancellation.take();
+                self.emit_terminal(
+                    AgentBackendEvent::Failed {
+                        message: "Failed to stop the local ACP session cleanly".to_string(),
+                    },
+                    ctx,
+                );
+            }
+        }
+    }
+
     fn handle_acp_event(&mut self, event: AcpTurnEvent, ctx: &mut ModelContext<Self>) {
         if self.terminal_event_emitted {
             return;
         }
-        if self.cancelled.load(Ordering::Acquire) && !matches!(event, AcpTurnEvent::Failed(_)) {
+        if self.cancelled.load(Ordering::Acquire) {
             return;
         }
 
@@ -445,25 +560,58 @@ impl Entity for LocalAcpResponseStream {
     type Event = LocalAcpResponseStreamEvent;
 }
 
-async fn run_turn(
-    conversation_id: AIConversationId,
-    prompt: String,
-    working_directory: PathBuf,
-    sessions: AcpSessionRegistry,
-    cancelled: Arc<AtomicBool>,
-    events_tx: async_channel::Sender<AcpTurnEvent>,
-) -> anyhow::Result<()> {
+async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
+    let RunTurnRequest {
+        conversation_id,
+        prompt,
+        working_directory,
+        agent_id,
+        session_start,
+        sessions,
+        cancelled,
+        termination_started,
+        events_tx,
+    } = request;
     if cancelled.load(Ordering::Acquire) {
+        if termination_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = events_tx
+                .send(LocalAcpProducerEvent::CancellationCompleted)
+                .await;
+        }
         return Ok(());
     }
 
     ensure_local_acp_execution_approved()?;
-    let config = local_acp_launch_config(working_directory)?;
+    let config = local_acp_launch_config(working_directory, &agent_id, session_start)?;
     let (managed_session, launch) = sessions
         .get_or_start(conversation_id, config)
         .context("Failed to spawn the local ACP session")?;
     let generation = managed_session.generation;
-    let session = managed_session.handle;
+    let session = managed_session.handle.clone();
+    let started_session = launch.is_some();
+
+    if cancelled.load(Ordering::Acquire) {
+        sessions.remove_if_current(conversation_id, generation);
+        if termination_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let result = managed_session.terminate().await;
+            if let Some(launch) = launch {
+                let _ = launch.wait().await;
+            }
+            let completion = if result.is_ok() {
+                LocalAcpProducerEvent::CancellationCompleted
+            } else {
+                LocalAcpProducerEvent::CancellationFailed
+            };
+            let _ = events_tx.send(completion).await;
+        }
+        return Ok(());
+    }
 
     if let Some(launch) = launch {
         match launch.wait().await {
@@ -471,24 +619,76 @@ async fn run_turn(
             Err(error)
                 if cancelled.load(Ordering::Acquire) && error.kind == AcpErrorKind::Closed =>
             {
+                sessions.remove_if_current(conversation_id, generation);
                 return Ok(());
             }
             Err(error) => {
                 sessions.remove_if_current(conversation_id, generation);
-                return Err(error).context("Failed to start the local ACP session");
+                return match error.kind {
+                    AcpErrorKind::LoadSession => {
+                        Err(error).context("Failed to resume the saved Codex session")
+                    }
+                    AcpErrorKind::LoadSessionUnsupported => Err(anyhow!(
+                        "The configured local Agent cannot resume saved Codex sessions; start a new conversation"
+                    )),
+                    AcpErrorKind::InvalidConfiguration
+                    | AcpErrorKind::Launch
+                    | AcpErrorKind::Initialize
+                    | AcpErrorKind::Authentication
+                    | AcpErrorKind::NewSession
+                    | AcpErrorKind::Prompt
+                    | AcpErrorKind::Protocol
+                    | AcpErrorKind::Timeout
+                    | AcpErrorKind::Connection
+                    | AcpErrorKind::Process
+                    | AcpErrorKind::Busy
+                    | AcpErrorKind::Closed => {
+                        Err(error).context("Failed to start the local ACP session")
+                    }
+                };
             }
         }
     }
 
     if cancelled.load(Ordering::Acquire) {
+        sessions.remove_if_current(conversation_id, generation);
+        if termination_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let completion = if managed_session.terminate().await.is_ok() {
+                LocalAcpProducerEvent::CancellationCompleted
+            } else {
+                LocalAcpProducerEvent::CancellationFailed
+            };
+            let _ = events_tx.send(completion).await;
+        }
         return Ok(());
+    }
+
+    if started_session {
+        let session_id = session
+            .session_id()
+            .ok_or_else(|| anyhow!("The local ACP session did not provide an ID"))?;
+        if events_tx
+            .send(LocalAcpProducerEvent::SessionEstablished(session_id))
+            .await
+            .is_err()
+        {
+            sessions.remove_if_current(conversation_id, generation);
+            let _ = managed_session.terminate().await;
+            return Ok(());
+        }
     }
 
     let events = match session.prompt(prompt).await {
         Ok(events) => events,
         Err(error) => {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
             sessions.remove_if_current(conversation_id, generation);
-            let _ = session.shutdown().await;
+            let _ = managed_session.terminate().await;
             return Err(error.into());
         }
     };
@@ -504,10 +704,15 @@ async fn run_turn(
         );
         if closes_session {
             sessions.remove_if_current(conversation_id, generation);
+            let _ = managed_session.terminate().await;
         }
-        if events_tx.send(event).await.is_err() {
+        if events_tx
+            .send(LocalAcpProducerEvent::Turn(event))
+            .await
+            .is_err()
+        {
             sessions.remove_if_current(conversation_id, generation);
-            let _ = session.shutdown().await;
+            let _ = managed_session.terminate().await;
             return Ok(());
         }
         if is_terminal {
@@ -529,10 +734,19 @@ fn require_local_acp_dev_opt_in(value: Option<&str>) -> anyhow::Result<()> {
     ))
 }
 
-fn local_acp_launch_config(working_directory: PathBuf) -> anyhow::Result<AcpLaunchConfig> {
+fn local_acp_launch_config(
+    working_directory: PathBuf,
+    agent_id: &AcpAgentId,
+    session_start: AcpSessionStart,
+) -> anyhow::Result<AcpLaunchConfig> {
+    AcpAgentConfig::configured(agent_id)
+        .ok_or_else(|| anyhow!("The configured local ACP agent is unavailable"))?;
     let command = environment_override("WARP_ACP_COMMAND")?;
     let args_json = environment_override("WARP_ACP_ARGS_JSON")?;
-    launch_config_from_overrides(working_directory, command.as_deref(), args_json.as_deref())
+    let mut config =
+        launch_config_from_overrides(working_directory, command.as_deref(), args_json.as_deref())?;
+    config.session_start = session_start;
+    Ok(config)
 }
 
 fn environment_override(name: &str) -> anyhow::Result<Option<String>> {
@@ -548,7 +762,12 @@ fn launch_config_from_overrides(
     command: Option<&str>,
     args_json: Option<&str>,
 ) -> anyhow::Result<AcpLaunchConfig> {
-    let command = command.unwrap_or(DEFAULT_ACP_COMMAND).trim();
+    let configured_agent = AcpAgentConfig::codex();
+    let default_command = configured_agent
+        .executable
+        .to_str()
+        .ok_or_else(|| anyhow!("The configured local ACP executable must be valid Unicode"))?;
+    let command = command.unwrap_or(default_command).trim();
     if command.is_empty() {
         return Err(anyhow!("WARP_ACP_COMMAND must not be empty"));
     }
@@ -556,7 +775,7 @@ fn launch_config_from_overrides(
     let args = match args_json {
         Some(args_json) => serde_json::from_str::<Vec<String>>(args_json)
             .context("WARP_ACP_ARGS_JSON must be a JSON array of strings")?,
-        None => DEFAULT_ACP_ARGS.iter().map(ToString::to_string).collect(),
+        None => configured_agent.args,
     };
 
     Ok(AcpLaunchConfig::new(command, working_directory).args(args))

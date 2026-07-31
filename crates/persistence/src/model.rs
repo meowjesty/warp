@@ -1161,10 +1161,85 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Stable device-local identity for an ACP adapter configuration.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[serde(transparent)]
+pub struct AcpAgentId(String);
+
+impl AcpAgentId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Backend identity persisted with a conversation. A missing field in older
+/// conversation JSON defaults to Warp's hosted backend.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PersistedAgentBackendIdentity {
+    #[default]
+    WarpHosted,
+    Acp {
+        agent_id: AcpAgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+}
+
+impl PersistedAgentBackendIdentity {
+    pub fn is_warp_hosted(&self) -> bool {
+        matches!(self, Self::WarpHosted)
+    }
+
+    pub fn acp_session(&self) -> Option<(&AcpAgentId, Option<&str>)> {
+        match self {
+            Self::WarpHosted => None,
+            Self::Acp {
+                agent_id,
+                session_id,
+            } => Some((agent_id, session_id.as_deref())),
+        }
+    }
+
+    pub fn for_fork(&self) -> Self {
+        match self {
+            Self::WarpHosted => Self::WarpHosted,
+            Self::Acp { agent_id, .. } => Self::Acp {
+                agent_id: agent_id.clone(),
+                session_id: None,
+            },
+        }
+    }
+
+    pub fn set_acp_session_id(&mut self, new_session_id: String) -> bool {
+        match self {
+            Self::WarpHosted => false,
+            Self::Acp { session_id, .. }
+                if session_id.as_deref() == Some(new_session_id.as_str()) =>
+            {
+                false
+            }
+            Self::Acp { session_id, .. } => {
+                *session_id = Some(new_session_id);
+                true
+            }
+        }
+    }
+}
+
 // Serializes to `conversation_data` column in `agent_conversations`.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AgentConversationData {
     pub server_conversation_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "PersistedAgentBackendIdentity::is_warp_hosted"
+    )]
+    pub backend_identity: PersistedAgentBackendIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_usage_metadata: Option<ConversationUsageMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -242,6 +242,8 @@ pub struct ConversationDetailsData {
     source_prompt: Option<String>,
     /// Copy link URL (session link if sandbox running, otherwise conversation link).
     copy_link_url: Option<String>,
+    /// Whether the backend supports creating a local fork of this conversation.
+    can_fork: bool,
     /// Parsed skill spec referenced by the task configuration.
     skill_spec: Option<SkillSpec>,
     /// Execution harness for this conversation/task.
@@ -357,6 +359,7 @@ impl ConversationDetailsData {
             open_action: None,
             source_prompt: conversation.initial_query(),
             copy_link_url,
+            can_fork: conversation.backend_identity().is_warp_hosted(),
             skill_spec: None,
             harness,
             fetch_error: None,
@@ -421,6 +424,7 @@ impl ConversationDetailsData {
             executor: task.executor.as_ref().map(PrincipalInfo::from),
             source_prompt: Some(task.prompt.clone()),
             copy_link_url,
+            can_fork: false,
             skill_spec,
             harness,
             fetch_error: None,
@@ -493,6 +497,7 @@ impl ConversationDetailsData {
                 open_action,
                 source_prompt,
                 copy_link_url,
+                can_fork: false,
                 skill_spec,
                 harness,
                 fetch_error: None,
@@ -520,6 +525,7 @@ impl ConversationDetailsData {
             open_action,
             source_prompt,
             copy_link_url,
+            can_fork: entry.capabilities.can_fork_locally,
             skill_spec: None,
             harness,
             fetch_error: None,
@@ -551,6 +557,7 @@ impl ConversationDetailsData {
             open_action: None,
             source_prompt: None,
             copy_link_url: None,
+            can_fork: false,
             skill_spec: None,
             harness: None,
             fetch_error,
@@ -593,6 +600,7 @@ impl ConversationDetailsData {
             artifacts,
             source_prompt: initial_query,
             copy_link_url,
+            can_fork: true,
             skill_spec: None,
             harness,
             fetch_error: None,
@@ -887,6 +895,7 @@ impl ConversationDetailsPanel {
                     conversation_id,
                     open_action,
                     data.copy_link_url.clone(),
+                    data.can_fork,
                 ))
             }
         }

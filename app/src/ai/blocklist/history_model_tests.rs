@@ -6,7 +6,7 @@ use chrono::{DateTime, Local, Utc};
 use itertools::Itertools;
 use uuid::Uuid;
 use warp_cli::agent::Harness;
-use warpui::{App, EntityId, ModelHandle};
+use warpui::{App, EntityId, ModelHandle, SingletonEntity};
 
 use super::{
     AIConversationMetadata, AIQueryHistoryOutputStatus, BeginConversationRenameError,
@@ -27,6 +27,9 @@ use crate::ai::agent::{
 };
 use crate::ai::ambient_agents::{
     AmbientAgentTaskId, AmbientConversationStatus, conversation_output_status_from_conversation,
+};
+use crate::ai::backend::{
+    AcpAgentConfig, AgentBackend, AgentBackendSelectionModel, PersistedAgentBackendIdentity,
 };
 use crate::ai::blocklist::ResponseStreamId;
 use crate::ai::blocklist::controller::RequestInput;
@@ -631,6 +634,7 @@ fn test_initialize_historical_conversations_resolves_parent_agent_id_children_vi
                 child_id,
                 AgentConversationData {
                     server_conversation_token: Some("child-token".to_string()),
+                    backend_identity: Default::default(),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
                     forked_from_server_conversation_token: None,
@@ -653,6 +657,7 @@ fn test_initialize_historical_conversations_resolves_parent_agent_id_children_vi
                 parent_id,
                 AgentConversationData {
                     server_conversation_token: Some("parent-token".to_string()),
+                    backend_identity: Default::default(),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
                     forked_from_server_conversation_token: None,
@@ -703,6 +708,7 @@ fn test_initialize_historical_conversations_uses_root_task_description_title() {
                 conversation_id: conversation_id.to_string(),
                 conversation_data: serde_json::to_string(&AgentConversationData {
                     server_conversation_token: Some("renamed-title-token".to_string()),
+                    backend_identity: Default::default(),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
                     forked_from_server_conversation_token: None,
@@ -869,6 +875,7 @@ fn test_initialize_historical_conversations_eagerly_hydrates_orchestration_child
                 child_id,
                 AgentConversationData {
                     server_conversation_token: Some("child-token".to_string()),
+                    backend_identity: Default::default(),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
                     forked_from_server_conversation_token: None,
@@ -892,6 +899,7 @@ fn test_initialize_historical_conversations_eagerly_hydrates_orchestration_child
                 parent_id,
                 AgentConversationData {
                     server_conversation_token: Some("parent-token".to_string()),
+                    backend_identity: Default::default(),
                     conversation_usage_metadata: None,
                     reverted_action_ids: None,
                     forked_from_server_conversation_token: None,
@@ -1361,6 +1369,85 @@ fn test_merge_cloud_conversation_metadata() {
 }
 
 #[test]
+fn new_conversations_capture_backend_and_do_not_switch_with_global_selection() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(|_| AuthStateProvider::new_logged_out_for_test());
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+        let history_model =
+            app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], vec![], &[]));
+        let terminal_view_id = EntityId::new();
+        let codex_id = AcpAgentConfig::codex().id;
+
+        AgentBackendSelectionModel::handle(&app).update(&mut app, |selection, ctx| {
+            selection.set_selected(AgentBackend::Acp(codex_id.clone()), ctx);
+        });
+        let acp_conversation_id = history_model.update(&mut app, |history, ctx| {
+            history.start_new_conversation(terminal_view_id, false, false, false, ctx)
+        });
+
+        AgentBackendSelectionModel::handle(&app).update(&mut app, |selection, ctx| {
+            selection.set_selected(AgentBackend::WarpHosted, ctx);
+        });
+        let hosted_conversation_id = history_model.update(&mut app, |history, ctx| {
+            history.start_new_conversation(terminal_view_id, false, false, false, ctx)
+        });
+
+        history_model.read(&app, |history, _| {
+            assert_eq!(
+                history
+                    .conversation(&acp_conversation_id)
+                    .expect("ACP conversation")
+                    .backend_identity(),
+                &PersistedAgentBackendIdentity::Acp {
+                    agent_id: codex_id,
+                    session_id: None,
+                }
+            );
+            assert_eq!(
+                history
+                    .conversation(&hosted_conversation_id)
+                    .expect("hosted conversation")
+                    .backend_identity(),
+                &PersistedAgentBackendIdentity::WarpHosted
+            );
+        });
+    });
+}
+
+#[test]
+fn acp_fork_is_rejected_before_persistence() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut global_resource_handles = GlobalResourceHandles::mock(&mut app);
+        global_resource_handles.model_event_sender = Some(sender);
+        app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(global_resource_handles));
+        let history_model =
+            app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], vec![], &[]));
+        let source = AIConversation::new_with_backend(
+            false,
+            false,
+            PersistedAgentBackendIdentity::Acp {
+                agent_id: AcpAgentConfig::codex().id,
+                session_id: Some("opaque-session".to_string()),
+            },
+        );
+
+        let error = history_model
+            .update(&mut app, |history, ctx| {
+                history.fork_conversation(&source, "[Fork] ", false, None, ctx)
+            })
+            .expect_err("ACP fork should be unavailable");
+
+        assert!(error.to_string().contains("cannot be forked"));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    });
+}
+
+#[test]
 fn cloud_metadata_merge_does_not_rekey_device_local_conversation() {
     use crate::ai::agent::conversation::AIConversation;
 
@@ -1368,11 +1455,22 @@ fn cloud_metadata_merge_does_not_rekey_device_local_conversation() {
         let history_model =
             app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], vec![], &[]));
         let terminal_view_id = EntityId::new();
-        let conversation = AIConversation::new(false, false);
+        let conversation = AIConversation::new_with_backend(
+            false,
+            false,
+            PersistedAgentBackendIdentity::Acp {
+                agent_id: AcpAgentConfig::codex().id,
+                session_id: Some("opaque-session".to_string()),
+            },
+        );
         let conversation_id = conversation.id();
 
         history_model.update(&mut app, |model, ctx| {
             model.restore_conversations(terminal_view_id, vec![conversation], ctx);
+            assert!(!model.set_server_conversation_token_for_conversation(
+                conversation_id,
+                "server-token".to_string()
+            ));
             model.merge_cloud_conversation_metadata(vec![create_server_metadata(
                 "Unrelated cloud conversation",
                 "server-token",
@@ -1389,6 +1487,49 @@ fn cloud_metadata_merge_does_not_rekey_device_local_conversation() {
             assert!(conversation.server_metadata().is_none());
         });
     });
+}
+
+#[test]
+fn persisted_acp_stale_server_token_is_not_rekeyed_by_cloud_merge() {
+    let conversation_id = AIConversationId::new();
+    let persisted = persisted_agent_conversation(
+        conversation_id,
+        AgentConversationData {
+            server_conversation_token: Some("stale-server-token".to_string()),
+            backend_identity: PersistedAgentBackendIdentity::Acp {
+                agent_id: AcpAgentConfig::codex().id,
+                session_id: Some("opaque-session".to_string()),
+            },
+            ..Default::default()
+        },
+        Utc::now().naive_utc(),
+        Some("Local Codex conversation"),
+    );
+    let mut history = BlocklistAIHistoryModel::new(vec![], vec![], &[persisted]);
+    let cloud_token = ServerConversationToken::new("stale-server-token".to_string());
+
+    history.merge_cloud_conversation_metadata(vec![create_server_metadata(
+        "Unrelated cloud conversation",
+        cloud_token.as_str(),
+        1.0,
+        None,
+    )]);
+
+    let local_metadata = history
+        .get_conversation_metadata(&conversation_id)
+        .expect("local ACP metadata should remain");
+    assert!(!local_metadata.has_cloud_data);
+    assert_eq!(local_metadata.server_conversation_token, None);
+    assert!(matches!(
+        &local_metadata.backend_identity,
+        PersistedAgentBackendIdentity::Acp { agent_id, session_id }
+            if agent_id.as_str() == "codex" && session_id.as_deref() == Some("opaque-session")
+    ));
+    assert!(!history.can_conversation_be_forked(&conversation_id));
+    assert_ne!(
+        history.find_conversation_id_by_server_token(&cloud_token),
+        Some(conversation_id)
+    );
 }
 
 /// Test that when a conversation is restored BEFORE cloud metadata is fetched,
@@ -3086,6 +3227,128 @@ fn local_output_snapshots_upsert_without_server_output_id() {
 }
 
 #[test]
+fn completed_acp_turn_persists_restorable_transcript_title_and_backend() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        let mut global_resource_handles = GlobalResourceHandles::mock(&mut app);
+        global_resource_handles.model_event_sender = Some(sender);
+        app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(global_resource_handles));
+        let history_model = app.add_singleton_model(|_| BlocklistAIHistoryModel::new_for_test());
+        let terminal_surface_id = EntityId::new();
+        let conversation = AIConversation::new_with_backend(
+            false,
+            false,
+            PersistedAgentBackendIdentity::Acp {
+                agent_id: AcpAgentConfig::codex().id,
+                session_id: Some("opaque-session".to_string()),
+            },
+        );
+        let conversation_id = conversation.id();
+        history_model.update(&mut app, |history, ctx| {
+            history.restore_conversations(terminal_surface_id, vec![conversation], ctx);
+        });
+        let stream_id = ResponseStreamId::new_for_test();
+
+        history_model.update(&mut app, |history, ctx| {
+            let exchange = create_exchange_with_query(
+                "Explain this repository",
+                Local::now(),
+                Some("/tmp/workspace".to_string()),
+            );
+            let task_id = history
+                .conversation(&conversation_id)
+                .expect("conversation should exist")
+                .get_root_task_id()
+                .clone();
+            history
+                .update_conversation_for_new_request_input(
+                    RequestInput {
+                        conversation_id,
+                        input_messages: HashMap::from([(task_id, exchange.input)]),
+                        working_directory: exchange.working_directory,
+                        model_id: exchange.model_id,
+                        coding_model_id: exchange.coding_model_id,
+                        cli_agent_model_id: exchange.cli_agent_model_id,
+                        computer_use_model_id: exchange.computer_use_model_id,
+                        shared_session_response_initiator: exchange.response_initiator,
+                        request_start_ts: exchange.start_time,
+                        supported_tools_override: None,
+                    },
+                    stream_id.clone(),
+                    terminal_surface_id,
+                    ctx,
+                )
+                .expect("append ACP input");
+            history.initialize_local_output_for_response_stream(
+                &stream_id,
+                conversation_id,
+                terminal_surface_id,
+                ctx,
+            );
+            history.upsert_output_message_for_response_stream(
+                &stream_id,
+                conversation_id,
+                terminal_surface_id,
+                AIAgentOutputMessage::text(
+                    MessageId::new("local-message".to_string()),
+                    AIAgentText {
+                        sections: vec![AIAgentTextSection::PlainText {
+                            text: "Local response".to_string().into(),
+                        }],
+                    },
+                ),
+                ctx,
+            );
+            history.mark_response_stream_completed_successfully(
+                &stream_id,
+                conversation_id,
+                terminal_surface_id,
+                ctx,
+            );
+            history.apply_conversation_title(
+                conversation_id,
+                "Renamed local conversation".to_string(),
+                ctx,
+            );
+        });
+
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("completed ACP turn should persist");
+        let persisted = persisted_agent_conversation_from_update_event(
+            receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("renamed ACP conversation should persist"),
+        );
+        assert_eq!(persisted.tasks.len(), 1);
+        let restored = convert_persisted_conversation_to_ai_conversation_with_metadata(persisted)
+            .expect("ACP transcript should restore");
+
+        assert_eq!(
+            restored.title().as_deref(),
+            Some("Renamed local conversation")
+        );
+        assert_eq!(
+            restored.initial_working_directory().as_deref(),
+            Some("/tmp/workspace")
+        );
+        assert!(matches!(
+            restored.backend_identity(),
+            PersistedAgentBackendIdentity::Acp { session_id: Some(session_id), .. }
+                if session_id == "opaque-session"
+        ));
+        let output = restored
+            .latest_exchange()
+            .and_then(|exchange| exchange.output_status.output())
+            .expect("restored ACP output")
+            .get();
+        assert_eq!(output.messages.len(), 1);
+        assert_eq!(output.messages[0].to_string(), "Local response");
+    });
+}
+
+#[test]
 fn test_assign_run_id_for_conversation_persists_updated_conversation_state() {
     App::test((), |mut app| async move {
         initialize_settings_for_tests(&mut app);
@@ -3392,6 +3655,7 @@ fn test_find_by_token_after_insert_forked_conversation_from_tasks() {
         let forked_conversation_id = AIConversationId::new();
         let conversation_data = AgentConversationData {
             server_conversation_token: Some("forked-token".to_string()),
+            backend_identity: Default::default(),
             conversation_usage_metadata: None,
             reverted_action_ids: None,
             forked_from_server_conversation_token: None,
@@ -3590,6 +3854,7 @@ fn test_fork_then_bind_handoff_token_resolves_to_forked_conversation() {
             vec![root_task],
             Some(AgentConversationData {
                 server_conversation_token: Some("src-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -3678,6 +3943,7 @@ fn test_fork_then_bind_handoff_token_persists_to_restored_conversation() {
             vec![root_task],
             Some(AgentConversationData {
                 server_conversation_token: Some("src-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -3791,6 +4057,7 @@ fn test_fork_then_bind_handoff_token_updates_cached_metadata_and_emits_refresh_e
             vec![root_task],
             Some(AgentConversationData {
                 server_conversation_token: Some("src-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -3920,6 +4187,7 @@ fn test_fork_conversation_preserves_task_ids_when_requested() {
             vec![root_task, subtask],
             Some(AgentConversationData {
                 server_conversation_token: Some("src-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -4071,6 +4339,7 @@ fn test_fork_conversation_title_override_replaces_prefix() {
             vec![root_task],
             Some(AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -4164,6 +4433,7 @@ fn hydrate_remote_child_placeholder_with_cloud_transcript_preserves_placeholder_
             vec![placeholder_root],
             Some(AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -4210,6 +4480,7 @@ fn hydrate_remote_child_placeholder_with_cloud_transcript_preserves_placeholder_
             cloud_tasks.clone(),
             Some(AgentConversationData {
                 server_conversation_token: Some("cloud-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -4966,6 +5237,7 @@ fn straddle_rewind_followup_requests_are_clean_and_durable() {
             vec![root_task, subtask],
             Some(AgentConversationData {
                 server_conversation_token: Some("token-1".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,

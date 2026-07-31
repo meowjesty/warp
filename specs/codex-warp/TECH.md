@@ -891,6 +891,43 @@ Exit criteria:
 - restart restores the transcript and either resumes the ACP session or clearly marks it non-resumable
 - ACP metadata is never synced to Warp cloud settings or conversation APIs
 
+#### Phase 3 result (2026-07-31)
+
+**Status:** complete for backend identity, device-local persistence, and Codex session restore. ACP context import/forking and rewind remain intentionally unavailable; interactive permission handling remains Phase 4.
+
+**Stable backend identity and selection**
+
+- Added the stable device-local Codex agent ID `codex` and an `AcpAgentConfig` describing its executable, argument list, allowed MCP servers, and active-terminal working-directory policy. `AgentBackend::Acp(AcpAgentId)` replaces the temporary undifferentiated local variant.
+- The backend selector is consulted only when creating a conversation. Each `AIConversation` captures a `PersistedAgentBackendIdentity`; all later dispatch uses that conversation-scoped identity, so changing the global selector cannot switch an existing conversation or silently fall back to hosted execution.
+- Logged-out native profiles default new conversations to the configured Codex backend when local processes are supported. Legacy persisted rows omit backend identity and deserialize as `WarpHosted`, preserving existing behavior.
+
+**Session persistence and restore**
+
+- `AgentConversationData` now persists ACP agent identity plus an optional opaque session ID. Hosted identity is the serde default and is omitted from newly serialized hosted rows. Session IDs are never logged or used as cloud identifiers.
+- The controller records the session ID only after ACP startup succeeds. Restored conversations use production `session/load`; unsupported load capability and rejected/missing provider sessions produce distinct non-resumable errors and never fall back to a new session. A conversation with no established ID may retry initial `session/new` after startup failure.
+- Session termination is shared per registry entry, so response cancellation and conversation clear/delete join the same process cleanup instead of racing duplicate termination requests. Cancellation terminal events are emitted only after cleanup, including cancellation before registry insertion.
+
+**Device-local transcript, outcome, and title persistence**
+
+- ACP optimistic exchanges are synthesized into local `api::Task` rows without a database migration. The representation preserves user queries, working directory, assistant text, reasoning, timestamps, globally unique message IDs, and success/cancelled/failed outcomes. Interrupted streaming restores as cancelled rather than falsely successful.
+- Restored transcripts use Warp's local persisted history while the adapter's load-time replay notifications are ignored. Local optimistic roots retain user-renamed descriptions, and local rename actions update/persist the title without calling the Warp server API.
+- Historical metadata carries backend identity before a conversation is loaded, so local/cloud coexistence and capability decisions do not depend on materializing the full transcript.
+
+**Cloud isolation and unsupported context operations**
+
+- ACP restore ignores stale server tokens and hosted fork metadata. ACP conversations reject server-token and server-metadata assignment, are excluded from server-token reverse indexing, report no cloud metadata, and are not re-keyed when unrelated cloud metadata is merged after Warp sign-in.
+- Fork and rewind are unavailable because copying or truncating Warp's transcript cannot preserve or remove Codex provider context safely. The history model rejects ACP forks before persistence; rewind exits before cancellation, diff reversion, or transcript truncation. Agent management, conversation details, command palette, block/footer/header controls, slash commands, Agent View entries, and context menus suppress the unsupported affordances for both loaded and historical ACP conversations.
+
+**Validation**
+
+- Passed all 27 `acp_client` tests (8 unit, 8 compatibility, and 11 conversation-session tests), including fresh-process load, rejected/unsupported load, opaque session publication, cancellation, and child reaping.
+- Passed all 24 persistence tests, including legacy hosted defaults, ACP identity/session round trips, and hosted-identity omission.
+- Passed Warp test-target compilation plus focused backend, local ACP, task outcome/title, conversation restore, history/persistence, conversation details, and fork-capability suites with Cargo limited to three build jobs and three test threads. The history-model suite passed 77/77 and the conversation suite passed 37/37.
+- The broader Agent Conversations module passed 57/60; its three unrelated async-fetch tests fail because their fixture does not register the pre-existing `AppExecutionMode` singleton. The ACP historical fork-capability test in that module passed.
+- Passed `./script/format`, strict `acp_client` and persistence Clippy, and Warp lib/test Clippy with only the documented unrelated deprecated `try_next` and `large_enum_variant` allowances.
+- Cross-platform cloud verification was not launched because Phase 3 is still uncommitted and therefore cannot be checked out by remote runners; no commit or push was created implicitly for verification.
+- Final independent review found no remaining Phase 3 correctness blockers.
+
 ### Phase 4 — Shared permissions and tool activity
 
 Work:

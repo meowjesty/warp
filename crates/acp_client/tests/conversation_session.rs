@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use acp_client::{
     AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPlanPriority,
-    AcpPlanStatus, AcpTimeouts, AcpToolKind, AcpToolStatus, AcpTurnEvent, AcpTurnEvents,
+    AcpPlanStatus, AcpSessionStart, AcpTimeouts, AcpToolKind, AcpToolStatus, AcpTurnEvent,
+    AcpTurnEvents,
 };
 use command::blocking::Command;
 use serde_json::Value;
@@ -16,6 +17,7 @@ fn fixture_config(extra_args: &[String]) -> AcpLaunchConfig {
         executable: PathBuf::from(env!("CARGO_BIN_EXE_acp-echo-fixture")),
         args,
         cwd,
+        session_start: AcpSessionStart::New,
         query_authentication_status: true,
         timeouts: AcpTimeouts {
             initialize: Duration::from_secs(3),
@@ -83,6 +85,66 @@ async fn repeated_prompts_reuse_the_same_child_and_session() {
 
     session.shutdown().await.expect("shut down fixture actor");
     assert_process_reaped(pid_before).await;
+}
+
+#[tokio::test]
+async fn new_session_exposes_opaque_session_id() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+
+    assert_eq!(session.session_id().as_deref(), Some("fixture-session"));
+
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn loads_existing_session_without_creating_a_new_one() {
+    let mut config = fixture_config(&[]);
+    config.args[1] = "hang-on-new-session".to_owned();
+    config.session_start = AcpSessionStart::Load("fixture-session".to_owned());
+
+    let session = AcpConversationSession::launch(config)
+        .await
+        .expect("load fixture session");
+
+    assert_eq!(session.session_id().as_deref(), Some("fixture-session"));
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn rejected_load_is_explicit_and_does_not_publish_session_id() {
+    let mut config = fixture_config(&[]);
+    config.args[1] = "fail-on-load".to_owned();
+    config.session_start = AcpSessionStart::Load("fixture-session".to_owned());
+    let launch = AcpConversationSession::start(config).expect("spawn fixture actor");
+    let pre_ready_handle = launch.handle();
+
+    let error = match launch.wait().await {
+        Ok(_) => panic!("rejected session load should not become ready"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.kind, AcpErrorKind::LoadSession);
+    assert_eq!(error.message, "failed to load the ACP session");
+    assert_eq!(pre_ready_handle.session_id(), None);
+}
+
+#[tokio::test]
+async fn load_requires_adapter_capability() {
+    let mut config = fixture_config(&[]);
+    config.args[1] = "no-load-capability".to_owned();
+    config.session_start = AcpSessionStart::Load("fixture-session".to_owned());
+    let launch = AcpConversationSession::start(config).expect("spawn fixture actor");
+    let pre_ready_handle = launch.handle();
+
+    let error = match launch.wait().await {
+        Ok(_) => panic!("unsupported session load should not become ready"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.kind, AcpErrorKind::LoadSessionUnsupported);
+    assert_eq!(pre_ready_handle.session_id(), None);
 }
 
 #[tokio::test]
@@ -171,6 +233,7 @@ async fn cancellation_interrupts_each_handshake_stage_and_reaps_the_child() {
         config.args[1] = behavior.to_owned();
         let launch = AcpConversationSession::start(config).expect("spawn fixture actor");
         let session = launch.handle();
+        assert_eq!(session.session_id(), None);
         let pid = wait_for_pid(&pid_file).await;
 
         tokio::time::timeout(Duration::from_secs(3), session.cancel())

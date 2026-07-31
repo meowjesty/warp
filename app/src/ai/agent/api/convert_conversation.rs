@@ -73,6 +73,7 @@ pub fn convert_conversation_data_to_ai_conversation(
     let agent_conversation_data = match restoration_mode {
         RestorationMode::Fork => AgentConversationData {
             server_conversation_token: None,
+            backend_identity: Default::default(),
             conversation_usage_metadata: usage_metadata,
             reverted_action_ids: None,
             forked_from_server_conversation_token: Some(
@@ -95,6 +96,7 @@ pub fn convert_conversation_data_to_ai_conversation(
             server_conversation_token: Some(
                 metadata.server_conversation_token.as_str().to_string(),
             ),
+            backend_identity: Default::default(),
             conversation_usage_metadata: usage_metadata,
             reverted_action_ids: None,
             forked_from_server_conversation_token: None,

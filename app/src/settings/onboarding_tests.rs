@@ -6,7 +6,7 @@ use warp_core::features::FeatureFlag;
 use warpui::{App, SingletonEntity};
 
 use crate::LaunchMode;
-use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel};
+use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendSelectionModel};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::execution_profiles::{
     AIExecutionProfile, ActionPermission, CloudAIExecutionProfileModel,
@@ -283,7 +283,7 @@ fn apply_onboarding_settings_keeps_agent_ai_enabled_without_account() {
             assert!(!*AISettings::as_ref(ctx).is_any_ai_enabled);
             assert_eq!(
                 AgentBackendSelectionModel::as_ref(ctx).selected(),
-                AgentBackend::LocalAcp
+                AgentBackend::Acp(AcpAgentConfig::codex().id)
             );
         });
     })
