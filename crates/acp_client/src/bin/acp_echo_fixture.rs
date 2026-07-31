@@ -192,11 +192,11 @@ async fn handle_prompt(
     .await?;
 
     if prompt.contains("permission") {
-        request_permission(lines, writer).await?;
+        let permission_result = request_permission(lines, writer).await?;
         write_session_update(
             writer,
             SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new("permission granted"),
+                TextContent::new(permission_result),
             ))),
         )
         .await?;
@@ -321,7 +321,7 @@ async fn write_normalization_updates(writer: &mut BufWriter<Stdout>) -> Result<(
 async fn request_permission(
     lines: &mut Lines<BufReader<Stdin>>,
     writer: &mut BufWriter<Stdout>,
-) -> Result<()> {
+) -> Result<String> {
     let tool_call = ToolCallUpdate::new(
         "fixture-tool",
         ToolCallUpdateFields::new()
@@ -357,7 +357,18 @@ async fn request_permission(
             if response.get("error").is_some() {
                 bail!("client returned an error for the fixture permission request");
             }
-            return Ok(());
+            let outcome = response
+                .pointer("/result/outcome/outcome")
+                .and_then(Value::as_str);
+            let option_id = response
+                .pointer("/result/outcome/optionId")
+                .and_then(Value::as_str);
+            return match (outcome, option_id) {
+                (Some("selected"), Some("allow-once")) => Ok("permission granted".to_owned()),
+                (Some("selected"), Some("reject-once")) => Ok("permission denied".to_owned()),
+                (Some("cancelled"), None) => Ok("permission cancelled".to_owned()),
+                _ => bail!("client returned an invalid permission outcome"),
+            };
         }
     }
 

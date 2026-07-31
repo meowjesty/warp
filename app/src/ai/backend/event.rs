@@ -33,7 +33,11 @@ pub(crate) enum AgentBackendEvent {
     ReasoningUpdated(AgentBackendContentSnapshot),
     PlanUpdated(AgentBackendContentSnapshot),
     ToolCallUpdated(AgentBackendContentSnapshot),
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    PermissionRequested(acp_client::AcpPermissionRequest),
     UsageUpdated(AgentBackendUsage),
     Finished(AgentBackendFinishReason),
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }

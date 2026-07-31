@@ -102,6 +102,10 @@ use crate::ai::agent::{
 };
 use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConversationsModelEvent};
 use crate::ai::ambient_agents::AmbientAgentTaskId;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::backend::local_acp::{
+    AcpBackendPermissionState, AcpSessionManager, AcpSessionManagerEvent,
+};
 use crate::ai::blocklist::action_model::NewConversationDecision;
 use crate::ai::blocklist::agent_view::{AgentViewController, AgentViewEntryOrigin};
 use crate::ai::blocklist::block::keyboard_navigable_buttons::{
@@ -110,6 +114,8 @@ use crate::ai::blocklist::block::keyboard_navigable_buttons::{
 use crate::ai::blocklist::context_model::AttachmentType;
 #[cfg(feature = "agent_mode_debug")]
 use crate::ai::blocklist::diff_types::FileDiff;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::blocklist::inline_action::acp_permission::AcpPermissionView;
 use crate::ai::blocklist::inline_action::ask_user_question_view::{
     self, AskUserQuestionView, AskUserQuestionViewEvent,
 };
@@ -947,6 +953,9 @@ pub struct AIBlock {
     /// Map from a requested MCP tool call action ID to its view handle and status.
     requested_mcp_tools: HashMap<AIAgentActionId, RequestedCommand>,
 
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    acp_permission_views: HashMap<String, ViewHandle<AcpPermissionView>>,
+
     /// Map from a requested edit action ID to its view handle and status.
     /// Uses IndexMap to preserve insertion order for correct revert ordering.
     requested_edits: IndexMap<AIAgentActionId, RequestedEdit>,
@@ -1512,6 +1521,8 @@ impl AIBlock {
             code_editor_views: Default::default(),
             requested_commands: Default::default(),
             requested_mcp_tools: Default::default(),
+            #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+            acp_permission_views: Default::default(),
             requested_edits: Default::default(),
             todo_list_states: Default::default(),
             comment_states,
@@ -1560,6 +1571,29 @@ impl AIBlock {
             terminal_view_handle,
             ask_user_question_view: None,
         };
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        if ctx.has_singleton_model::<AcpSessionManager>() {
+            ctx.subscribe_to_model(
+                &AcpSessionManager::handle(ctx),
+                |block, _, event: &AcpSessionManagerEvent, ctx| {
+                    let AcpSessionManagerEvent::PermissionChanged(permission_id) = event;
+                    let permission = AcpSessionManager::as_ref(ctx).permission(*permission_id);
+                    let applies = permission.is_some_and(|permission| {
+                        permission.conversation_id == block.client_ids.conversation_id
+                    });
+                    let is_pending = permission.is_some_and(|permission| {
+                        matches!(permission.state, AcpBackendPermissionState::Pending)
+                    });
+                    if applies {
+                        block.sync_acp_permission_views(ctx);
+                        if is_pending {
+                            ctx.emit(AIBlockEvent::ActionBlockedOnUserConfirmation);
+                        }
+                        ctx.notify();
+                    }
+                },
+            );
+        }
         me.run_secret_redaction_on_user_query(me.client_ids.conversation_id, ctx);
         me.spawn_link_detection(ctx);
 
@@ -1974,7 +2008,64 @@ impl AIBlock {
         ctx.notify();
     }
 
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn pending_acp_permission_view(
+        &self,
+        app: &AppContext,
+    ) -> Option<&ViewHandle<AcpPermissionView>> {
+        if !app.has_singleton_model::<AcpSessionManager>() {
+            return None;
+        }
+        let permission = AcpSessionManager::as_ref(app)
+            .pending_permission_for_conversation(self.client_ids.conversation_id)?;
+        self.acp_permission_views
+            .get(&permission.tool_message_id)
+            .filter(|view| view.as_ref(app).matches(permission.id))
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn sync_acp_permission_views(&mut self, ctx: &mut ViewContext<Self>) {
+        if !ctx.has_singleton_model::<AcpSessionManager>() {
+            return;
+        }
+        let mut permissions = Vec::new();
+        if let Some(output) = self.model.status(ctx).output_to_render() {
+            for message in &output.get().messages {
+                if !matches!(message.message, AIAgentOutputMessageType::Text(_)) {
+                    continue;
+                }
+                if let Some(permission) = AcpSessionManager::as_ref(ctx)
+                    .permission_for_message(self.client_ids.conversation_id, &message.id)
+                {
+                    permissions.push(permission);
+                }
+            }
+        }
+        let active_message_ids = permissions
+            .iter()
+            .map(|permission| permission.tool_message_id.clone())
+            .collect::<HashSet<_>>();
+        self.acp_permission_views
+            .retain(|message_id, _| active_message_ids.contains(message_id));
+        for permission in permissions {
+            let needs_view = self
+                .acp_permission_views
+                .get(&permission.tool_message_id)
+                .is_none_or(|view| !view.as_ref(ctx).matches(permission.id));
+            if !needs_view {
+                continue;
+            }
+            let message_id = permission.tool_message_id.clone();
+            let view =
+                ctx.add_typed_action_view(move |ctx| AcpPermissionView::new(permission, ctx));
+            self.acp_permission_views.insert(message_id, view);
+        }
+    }
+
     fn handle_updated_output(&mut self, output: &AIAgentOutput, ctx: &mut ViewContext<Self>) {
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        self.sync_acp_permission_views(ctx);
+
         // Ensure ui state handles are initialized for todo operation output messages.
         for message in &output.messages {
             if let AIAgentOutputMessageType::TodoOperation(TodoOperation::UpdateTodos { .. }) =
@@ -4541,6 +4632,11 @@ impl AIBlock {
 
     /// Returns `true` if the block contains any actions that are blocked on user confirmation.
     pub fn is_blocked_on_user_confirmation(&self, app: &AppContext) -> bool {
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        if self.pending_acp_permission_view(app).is_some() {
+            return true;
+        }
+
         self.requested_action_ids
             .iter()
             .filter_map(|id| self.action_model.as_ref(app).get_action_status(id))
@@ -4990,6 +5086,12 @@ impl AIBlock {
     }
 
     pub fn focus_subview_if_necessary(&self, ctx: &mut ViewContext<Self>) -> bool {
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        if let Some(view) = self.pending_acp_permission_view(ctx) {
+            ctx.focus(view);
+            return true;
+        }
+
         let mut did_focus_subview = false;
         let pending_action_id = self
             .action_model

@@ -52,6 +52,12 @@ pub use crate::ai::ambient_agents::AmbientAgentTaskId;
 pub use crate::ai::ambient_agents::telemetry::{
     CloudAgentTelemetryEvent, HandoffEntryPoint, HandoffSurface,
 };
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+pub use crate::ai::backend::local_acp::{
+    AcpBackendPermissionId, AcpBackendPermissionOption, AcpBackendPermissionOptionId,
+    AcpBackendPermissionOptionKind, AcpBackendPermissionSnapshot, AcpBackendPermissionState,
+    AcpSessionManager, AcpSessionManagerEvent,
+};
 pub use crate::ai::blocklist::agent_view::{
     AgentViewController, AgentViewDisplayMode, AgentViewEntryOrigin, EnterAgentViewError,
     EphemeralMessageModel,

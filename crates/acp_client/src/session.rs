@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -5,21 +6,24 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientRequest, ContentBlock, ErrorCode, ExtRequest, Implementation,
-    InitializeRequest, LoadSessionRequest, NewSessionRequest, PlanEntryPriority, PlanEntryStatus,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
+    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, ConnectionTo};
 use futures::FutureExt;
+use futures::lock::Mutex as AsyncMutex;
 use serde_json::json;
 
 use crate::AcpError;
 use crate::error::AcpErrorKind;
 use crate::event::{
-    AcpContentDelta, AcpCost, AcpFinishReason, AcpPlan, AcpPlanEntry, AcpPlanPriority,
-    AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus,
-    AcpTurnEvent, AcpTurnFailure, AcpUsage,
+    AcpContentDelta, AcpCost, AcpFinishReason, AcpPermissionDecision, AcpPermissionOption,
+    AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan, AcpPlanEntry,
+    AcpPlanPriority, AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind,
+    AcpToolLocation, AcpToolStatus, AcpTurnEvent, AcpTurnFailure, AcpUsage,
 };
 use crate::process::{PROCESS_ERROR_CODE, ProcessTransport};
 
@@ -110,30 +114,112 @@ pub struct AcpSessionHandle {
     shared: Arc<Mutex<SharedState>>,
 }
 
-/// Ordered receiver for one ACP turn. Normal updates are bounded separately
-/// from the terminal control event so cancellation and process reaping cannot
-/// be blocked by a full update queue.
+/// Ordered receiver for one ACP turn. Normal updates and permission requests
+/// use separate bounded channels so a full update queue cannot block a
+/// permission callback, then are merged back into callback order here.
 pub struct AcpTurnEvents {
-    updates: async_channel::Receiver<AcpTurnEvent>,
+    permissions: async_channel::Receiver<SequencedTurnEvent>,
+    updates: async_channel::Receiver<SequencedTurnEvent>,
     terminal: async_channel::Receiver<AcpTurnEvent>,
+    receive_state: AsyncMutex<TurnReceiveState>,
+}
+
+#[derive(Debug)]
+struct SequencedTurnEvent {
+    sequence: u64,
+    event: AcpTurnEvent,
+}
+
+#[derive(Default)]
+struct TurnReceiveState {
+    next_sequence: u64,
+    buffered: BTreeMap<u64, AcpTurnEvent>,
+    permissions_closed: bool,
+    updates_closed: bool,
+}
+
+impl TurnReceiveState {
+    fn push(&mut self, event: SequencedTurnEvent) {
+        self.buffered.insert(event.sequence, event.event);
+    }
+
+    fn pop_next(&mut self) -> Option<AcpTurnEvent> {
+        let event = self.buffered.remove(&self.next_sequence)?;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        Some(event)
+    }
 }
 
 impl AcpTurnEvents {
     pub async fn recv(&self) -> Result<AcpTurnEvent, async_channel::RecvError> {
-        if let Ok(event) = self.updates.try_recv() {
-            return Ok(event);
-        }
+        let mut state = self.receive_state.lock().await;
+        loop {
+            loop {
+                match self.permissions.try_recv() {
+                    Ok(event) => state.push(event),
+                    Err(async_channel::TryRecvError::Empty) => break,
+                    Err(async_channel::TryRecvError::Closed) => {
+                        state.permissions_closed = true;
+                        break;
+                    }
+                }
+            }
+            loop {
+                match self.updates.try_recv() {
+                    Ok(event) => state.push(event),
+                    Err(async_channel::TryRecvError::Empty) => break,
+                    Err(async_channel::TryRecvError::Closed) => {
+                        state.updates_closed = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(event) = state.pop_next() {
+                return Ok(event);
+            }
+            if state.permissions_closed && state.updates_closed {
+                return self.terminal.recv().await;
+            }
 
-        let update = self.updates.recv().fuse();
-        let terminal = self.terminal.recv().fuse();
-        futures::pin_mut!(update);
-        futures::pin_mut!(terminal);
-        futures::select_biased! {
-            event = update => match event {
-                Ok(event) => Ok(event),
-                Err(_) => terminal.await,
-            },
-            event = terminal => event,
+            let terminal = self.terminal.recv().fuse();
+            futures::pin_mut!(terminal);
+            if state.permissions_closed {
+                let update = self.updates.recv().fuse();
+                futures::pin_mut!(update);
+                futures::select_biased! {
+                    event = update => match event {
+                        Ok(event) => state.push(event),
+                        Err(_) => state.updates_closed = true,
+                    },
+                    event = terminal => return event,
+                }
+            } else if state.updates_closed {
+                let permission = self.permissions.recv().fuse();
+                futures::pin_mut!(permission);
+                futures::select_biased! {
+                    event = permission => match event {
+                        Ok(event) => state.push(event),
+                        Err(_) => state.permissions_closed = true,
+                    },
+                    event = terminal => return event,
+                }
+            } else {
+                let permission = self.permissions.recv().fuse();
+                let update = self.updates.recv().fuse();
+                futures::pin_mut!(permission);
+                futures::pin_mut!(update);
+                futures::select_biased! {
+                    event = permission => match event {
+                        Ok(event) => state.push(event),
+                        Err(_) => state.permissions_closed = true,
+                    },
+                    event = update => match event {
+                        Ok(event) => state.push(event),
+                        Err(_) => state.updates_closed = true,
+                    },
+                    event = terminal => return event,
+                }
+            }
         }
     }
 }
@@ -179,6 +265,7 @@ impl AcpConversationSession {
                 let mut shared = supervisor_shared
                     .lock()
                     .expect("ACP session state mutex poisoned");
+                cancel_pending_permissions(&mut shared);
                 (
                     shared.active.take(),
                     shared.termination_ack.take(),
@@ -189,6 +276,7 @@ impl AcpConversationSession {
 
             let actor_error = select_final_actor_error(recorded_error, result.err());
             if let Some(active) = active {
+                active.permissions.close();
                 active.updates.close();
                 let event = if actor_error.kind == AcpErrorKind::Closed {
                     deferred_terminal.unwrap_or_else(|| {
@@ -266,6 +354,7 @@ impl AcpSessionHandle {
     }
 
     pub async fn prompt(&self, prompt: impl Into<String>) -> Result<AcpTurnEvents, AcpError> {
+        let (permissions_tx, permissions_rx) = async_channel::bounded(COMMAND_CHANNEL_CAPACITY);
         let (updates_tx, updates_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
         let (terminal_tx, terminal_rx) = async_channel::bounded(1);
         let (overflow_tx, overflow_rx) = async_channel::bounded(1);
@@ -273,6 +362,7 @@ impl AcpSessionHandle {
         self.commands
             .send(Command::Prompt {
                 prompt: prompt.into(),
+                permissions: permissions_tx,
                 updates: updates_tx,
                 terminal: terminal_tx,
                 overflow: overflow_tx,
@@ -283,9 +373,41 @@ impl AcpSessionHandle {
             .map_err(|_| AcpError::closed())?;
         accepted_rx.recv().await.map_err(|_| AcpError::closed())??;
         Ok(AcpTurnEvents {
+            permissions: permissions_rx,
             updates: updates_rx,
             terminal: terminal_rx,
+            receive_state: AsyncMutex::new(TurnReceiveState::default()),
         })
+    }
+
+    /// Select an exact option advertised for a pending permission request.
+    pub async fn respond_to_permission(
+        &self,
+        request_id: AcpPermissionRequestId,
+        decision: AcpPermissionDecision,
+    ) -> Result<(), AcpError> {
+        let response = {
+            let mut shared = self
+                .shared
+                .lock()
+                .expect("ACP session state mutex poisoned");
+            let Some(pending) = shared.pending_permissions.remove(&request_id) else {
+                return Err(AcpError::closed());
+            };
+            if let AcpPermissionDecision::Selected { option_id } = &decision
+                && !pending.option_ids.contains(option_id)
+            {
+                shared.pending_permissions.insert(request_id, pending);
+                return Err(AcpError::invalid_configuration(
+                    "the selected ACP permission option was not advertised",
+                ));
+            }
+            pending.response
+        };
+        response
+            .send(decision)
+            .await
+            .map_err(|_| AcpError::closed())
     }
 
     /// Cancel the active turn and terminate the actor. Calling this while idle
@@ -312,7 +434,8 @@ impl AcpSessionHandle {
 enum Command {
     Prompt {
         prompt: String,
-        updates: async_channel::Sender<AcpTurnEvent>,
+        permissions: async_channel::Sender<SequencedTurnEvent>,
+        updates: async_channel::Sender<SequencedTurnEvent>,
         terminal: async_channel::Sender<AcpTurnEvent>,
         overflow: async_channel::Sender<()>,
         overflow_rx: async_channel::Receiver<()>,
@@ -327,15 +450,26 @@ struct TerminationRequest {
 #[derive(Clone)]
 struct ActiveTurn {
     session_id: String,
-    updates: async_channel::Sender<AcpTurnEvent>,
+    permissions: async_channel::Sender<SequencedTurnEvent>,
+    updates: async_channel::Sender<SequencedTurnEvent>,
     terminal: async_channel::Sender<AcpTurnEvent>,
     overflow: async_channel::Sender<()>,
+}
+
+struct PendingPermission {
+    option_ids: HashSet<String>,
+    response: async_channel::Sender<AcpPermissionDecision>,
 }
 
 #[derive(Default)]
 struct SharedState {
     session_id: Option<String>,
     active: Option<ActiveTurn>,
+    next_permission_request_id: u64,
+    next_turn_event_sequence: u64,
+    event_stream_closed: bool,
+    event_overflowed: bool,
+    pending_permissions: HashMap<AcpPermissionRequestId, PendingPermission>,
     termination_ack: Option<async_channel::Sender<Result<(), AcpError>>>,
     deferred_terminal: Option<AcpTurnEvent>,
     failure: Option<AcpError>,
@@ -351,6 +485,7 @@ async fn run_actor(
     shared: Arc<Mutex<SharedState>>,
 ) -> Result<(), AcpError> {
     let notification_shared = shared.clone();
+    let permission_shared = shared.clone();
     let builder = agent_client_protocol::Client
         .builder()
         .name("warp-acp-client")
@@ -362,10 +497,9 @@ async fn run_actor(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |_request: RequestPermissionRequest, responder, _connection| {
-                responder.respond(RequestPermissionResponse::new(
-                    RequestPermissionOutcome::Cancelled,
-                ))
+            async move |request: RequestPermissionRequest, responder, _connection| {
+                let outcome = receive_permission_request(request, &permission_shared).await;
+                responder.respond(RequestPermissionResponse::new(outcome))
             },
             agent_client_protocol::on_receive_request!(),
         );
@@ -510,6 +644,7 @@ async fn run_connection(
             command = command => match command.map_err(|_| AcpError::closed())? {
                 Command::Prompt {
                     prompt,
+                    permissions,
                     updates,
                     terminal,
                     overflow,
@@ -526,15 +661,21 @@ async fn run_connection(
                         continue;
                     }
 
-                    shared
-                        .lock()
-                        .expect("ACP session state mutex poisoned")
-                        .active = Some(ActiveTurn {
-                        session_id: session_id.to_string(),
-                        updates,
-                        terminal,
-                        overflow,
-                    });
+                    {
+                        let mut state = shared
+                            .lock()
+                            .expect("ACP session state mutex poisoned");
+                        state.next_turn_event_sequence = 0;
+                        state.event_stream_closed = false;
+                        state.event_overflowed = false;
+                        state.active = Some(ActiveTurn {
+                            session_id: session_id.to_string(),
+                            permissions,
+                            updates,
+                            terminal,
+                            overflow,
+                        });
+                    }
                     let _ = accepted.send(Ok(())).await;
 
                     match run_prompt(
@@ -697,43 +838,133 @@ async fn run_prompt(
     }
 }
 
+async fn receive_permission_request(
+    request: RequestPermissionRequest,
+    shared: &Arc<Mutex<SharedState>>,
+) -> RequestPermissionOutcome {
+    let decision = {
+        let mut shared = shared.lock().expect("ACP session state mutex poisoned");
+        let Some(active) = shared.active.as_ref().cloned() else {
+            return RequestPermissionOutcome::Cancelled;
+        };
+        if active.session_id != request.session_id.to_string()
+            || shared.event_stream_closed
+            || shared.event_overflowed
+        {
+            return RequestPermissionOutcome::Cancelled;
+        }
+
+        let request_id = AcpPermissionRequestId(shared.next_permission_request_id);
+        shared.next_permission_request_id = shared.next_permission_request_id.wrapping_add(1);
+        let option_ids = request
+            .options
+            .iter()
+            .map(|option| option.option_id.to_string())
+            .collect();
+        let options = request
+            .options
+            .into_iter()
+            .map(|option| AcpPermissionOption {
+                option_id: option.option_id.to_string(),
+                name: option.name,
+                kind: match option.kind {
+                    PermissionOptionKind::AllowOnce => AcpPermissionOptionKind::AllowOnce,
+                    PermissionOptionKind::AllowAlways => AcpPermissionOptionKind::AllowAlways,
+                    PermissionOptionKind::RejectOnce => AcpPermissionOptionKind::RejectOnce,
+                    PermissionOptionKind::RejectAlways => AcpPermissionOptionKind::RejectAlways,
+                    _ => AcpPermissionOptionKind::Unknown,
+                },
+            })
+            .collect();
+        let (response, decision) = async_channel::bounded(1);
+        let event = SequencedTurnEvent {
+            sequence: shared.next_turn_event_sequence,
+            event: AcpTurnEvent::PermissionRequested(AcpPermissionRequest {
+                request_id,
+                tool_call: normalize_tool_call_update(request.tool_call),
+                options,
+            }),
+        };
+        if active.permissions.try_send(event).is_err() {
+            shared.event_overflowed = true;
+            let _ = active.overflow.try_send(());
+            return RequestPermissionOutcome::Cancelled;
+        }
+        shared.next_turn_event_sequence = shared.next_turn_event_sequence.wrapping_add(1);
+        shared.pending_permissions.insert(
+            request_id,
+            PendingPermission {
+                option_ids,
+                response,
+            },
+        );
+        decision
+    };
+
+    match decision.recv().await.ok() {
+        Some(AcpPermissionDecision::Selected { option_id }) => {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id))
+        }
+        Some(AcpPermissionDecision::Cancelled) | None => RequestPermissionOutcome::Cancelled,
+    }
+}
+
+fn cancel_pending_permissions(shared: &mut SharedState) {
+    for (_, pending) in shared.pending_permissions.drain() {
+        let _ = pending.response.try_send(AcpPermissionDecision::Cancelled);
+    }
+}
+
 async fn route_notification(notification: SessionNotification, shared: &Arc<Mutex<SharedState>>) {
-    let route = shared
-        .lock()
-        .expect("ACP session state mutex poisoned")
-        .active
-        .clone();
-    let Some(route) = route else {
+    let mut shared = shared.lock().expect("ACP session state mutex poisoned");
+    let Some(route) = shared.active.as_ref().cloned() else {
         return;
     };
-    if route.session_id != notification.session_id.to_string() {
+    if route.session_id != notification.session_id.to_string()
+        || shared.event_stream_closed
+        || shared.event_overflowed
+    {
         return;
     }
-    if let Some(event) = normalize_update(notification.update)
-        && route.updates.try_send(event).is_err()
-    {
+    let Some(event) = normalize_update(notification.update) else {
+        return;
+    };
+    let event = SequencedTurnEvent {
+        sequence: shared.next_turn_event_sequence,
+        event,
+    };
+    if route.updates.try_send(event).is_err() {
+        shared.event_overflowed = true;
         let _ = route.overflow.try_send(());
+    } else {
+        shared.next_turn_event_sequence = shared.next_turn_event_sequence.wrapping_add(1);
     }
 }
 
 async fn send_terminal(shared: &Arc<Mutex<SharedState>>, event: AcpTurnEvent) {
-    let route = shared
-        .lock()
-        .expect("ACP session state mutex poisoned")
-        .active
-        .as_ref()
-        .map(|active| (active.updates.clone(), active.terminal.clone()));
-    if let Some((updates, terminal)) = route {
+    let route = {
+        let mut shared = shared.lock().expect("ACP session state mutex poisoned");
+        shared.event_stream_closed = true;
+        cancel_pending_permissions(&mut shared);
+        shared.active.as_ref().map(|active| {
+            (
+                active.permissions.clone(),
+                active.updates.clone(),
+                active.terminal.clone(),
+            )
+        })
+    };
+    if let Some((permissions, updates, terminal)) = route {
+        permissions.close();
         updates.close();
         let _ = terminal.send(event).await;
     }
 }
 
 fn record_termination(request: TerminationRequest, shared: &Arc<Mutex<SharedState>>) {
-    shared
-        .lock()
-        .expect("ACP session state mutex poisoned")
-        .termination_ack = Some(request.ack);
+    let mut shared = shared.lock().expect("ACP session state mutex poisoned");
+    cancel_pending_permissions(&mut shared);
+    shared.termination_ack = Some(request.ack);
 }
 
 fn defer_terminal(shared: &Arc<Mutex<SharedState>>, event: AcpTurnEvent) {
@@ -744,10 +975,9 @@ fn defer_terminal(shared: &Arc<Mutex<SharedState>>, event: AcpTurnEvent) {
 }
 
 fn clear_active(shared: &Arc<Mutex<SharedState>>) {
-    shared
-        .lock()
-        .expect("ACP session state mutex poisoned")
-        .active = None;
+    let mut shared = shared.lock().expect("ACP session state mutex poisoned");
+    cancel_pending_permissions(&mut shared);
+    shared.active = None;
 }
 
 async fn with_timeout<T>(

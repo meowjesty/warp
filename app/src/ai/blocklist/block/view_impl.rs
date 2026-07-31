@@ -1086,6 +1086,8 @@ impl View for AIBlock {
                 secret_redaction_state: &self.secret_redaction_state,
                 requested_commands: &self.requested_commands,
                 requested_mcp_tools: &self.requested_mcp_tools,
+                #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+                acp_permission_views: &self.acp_permission_views,
                 requested_edits: &self.requested_edits,
                 unit_test_suggestions: &self.unit_tests_suggestions,
                 todo_list_states: &self.todo_list_states,

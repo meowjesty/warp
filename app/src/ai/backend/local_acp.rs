@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use acp_client::{
-    AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPlan,
+    AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPermissionDecision,
+    AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan,
     AcpPlanPriority, AcpPlanStatus, AcpSessionHandle, AcpSessionStart, AcpToolCallUpdate,
     AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent,
 };
@@ -106,8 +107,90 @@ fn generation_is_current(current: Option<u64>, expected: u64) -> bool {
     current == Some(expected)
 }
 
-pub(crate) struct AcpSessionManager {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AcpBackendPermissionId(u64);
+
+impl AcpBackendPermissionId {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_for_test(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AcpBackendPermissionOptionId(usize);
+
+impl AcpBackendPermissionOptionId {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_for_test(value: usize) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpBackendPermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    Unknown,
+}
+
+impl AcpBackendPermissionOptionKind {
+    pub fn is_allow(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+
+    pub fn is_reject(self) -> bool {
+        matches!(self, Self::RejectOnce | Self::RejectAlways)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpBackendPermissionOption {
+    pub id: AcpBackendPermissionOptionId,
+    pub name: String,
+    pub kind: AcpBackendPermissionOptionKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpBackendPermissionState {
+    Pending,
+    Allowed { option_name: String },
+    Denied { option_name: String },
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpBackendPermissionSnapshot {
+    pub id: AcpBackendPermissionId,
+    pub conversation_id: AIConversationId,
+    pub tool_message_id: String,
+    pub title: String,
+    pub options: Vec<AcpBackendPermissionOption>,
+    pub state: AcpBackendPermissionState,
+}
+
+struct AcpBackendPermissionControl {
+    generation: u64,
+    request_id: AcpPermissionRequestId,
+    option_ids: Vec<String>,
+}
+
+struct AcpBackendPermissionEntry {
+    snapshot: AcpBackendPermissionSnapshot,
+    control: Option<AcpBackendPermissionControl>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpSessionManagerEvent {
+    PermissionChanged(AcpBackendPermissionId),
+}
+
+pub struct AcpSessionManager {
     sessions: AcpSessionRegistry,
+    next_permission_id: u64,
+    permissions: HashMap<AcpBackendPermissionId, AcpBackendPermissionEntry>,
 }
 
 impl AcpSessionManager {
@@ -136,6 +219,8 @@ impl AcpSessionManager {
         });
         Self {
             sessions: AcpSessionRegistry::default(),
+            next_permission_id: 0,
+            permissions: HashMap::new(),
         }
     }
 
@@ -148,6 +233,9 @@ impl AcpSessionManager {
         conversation_id: AIConversationId,
         ctx: &mut ModelContext<Self>,
     ) {
+        self.cancel_permissions_for_conversation(conversation_id, ctx);
+        self.permissions
+            .retain(|_, entry| entry.snapshot.conversation_id != conversation_id);
         let Some(session) = self.sessions.current(conversation_id) else {
             return;
         };
@@ -161,10 +249,297 @@ impl AcpSessionManager {
             },
         );
     }
+
+    pub(crate) fn register_permission(
+        &mut self,
+        conversation_id: AIConversationId,
+        request: AcpPermissionRequest,
+        ctx: &mut ModelContext<Self>,
+    ) -> Option<AcpBackendPermissionId> {
+        let session = self.sessions.current(conversation_id)?;
+        let tool_message_id = acp_tool_message_id(&request.tool_call.tool_call_id);
+        if self.permissions.values().any(|entry| {
+            entry.snapshot.conversation_id == conversation_id
+                && entry.snapshot.tool_message_id == tool_message_id
+                && entry.control.is_some()
+        }) {
+            let handle = session.handle;
+            let request_id = request.request_id;
+            let _ = ctx.spawn(
+                async move {
+                    handle
+                        .respond_to_permission(request_id, AcpPermissionDecision::Cancelled)
+                        .await
+                },
+                |_, _, _| {},
+            );
+            return None;
+        }
+
+        let permission_id = AcpBackendPermissionId(self.next_permission_id);
+        self.next_permission_id = self.next_permission_id.wrapping_add(1);
+        let title = request
+            .tool_call
+            .title
+            .clone()
+            .unwrap_or_else(|| "Tool call".to_string());
+        let mut option_ids = Vec::with_capacity(request.options.len());
+        let options = request
+            .options
+            .into_iter()
+            .enumerate()
+            .map(|(index, option)| {
+                option_ids.push(option.option_id);
+                AcpBackendPermissionOption {
+                    id: AcpBackendPermissionOptionId(index),
+                    name: option.name,
+                    kind: normalize_permission_option_kind(option.kind),
+                }
+            })
+            .collect();
+        self.permissions.insert(
+            permission_id,
+            AcpBackendPermissionEntry {
+                snapshot: AcpBackendPermissionSnapshot {
+                    id: permission_id,
+                    conversation_id,
+                    tool_message_id,
+                    title,
+                    options,
+                    state: AcpBackendPermissionState::Pending,
+                },
+                control: Some(AcpBackendPermissionControl {
+                    generation: session.generation,
+                    request_id: request.request_id,
+                    option_ids,
+                }),
+            },
+        );
+        ctx.emit(AcpSessionManagerEvent::PermissionChanged(permission_id));
+        ctx.notify();
+        Some(permission_id)
+    }
+
+    pub fn permission(
+        &self,
+        permission_id: AcpBackendPermissionId,
+    ) -> Option<&AcpBackendPermissionSnapshot> {
+        self.permissions
+            .get(&permission_id)
+            .map(|entry| &entry.snapshot)
+    }
+
+    fn has_pending_permission_for_tool_call(
+        &self,
+        conversation_id: AIConversationId,
+        tool_call_id: &str,
+    ) -> bool {
+        let tool_message_id = acp_tool_message_id(tool_call_id);
+        self.permissions.values().any(|entry| {
+            entry.snapshot.conversation_id == conversation_id
+                && entry.snapshot.tool_message_id == tool_message_id
+                && entry.control.is_some()
+        })
+    }
+
+    pub fn pending_permission_for_conversation(
+        &self,
+        conversation_id: AIConversationId,
+    ) -> Option<&AcpBackendPermissionSnapshot> {
+        self.permissions
+            .values()
+            .filter(|entry| {
+                entry.snapshot.conversation_id == conversation_id
+                    && matches!(entry.snapshot.state, AcpBackendPermissionState::Pending)
+            })
+            .min_by_key(|entry| entry.snapshot.id)
+            .map(|entry| &entry.snapshot)
+    }
+
+    pub fn permission_for_message(
+        &self,
+        conversation_id: AIConversationId,
+        tool_message_id: &str,
+    ) -> Option<AcpBackendPermissionSnapshot> {
+        self.permissions
+            .values()
+            .filter(|entry| {
+                entry.snapshot.conversation_id == conversation_id
+                    && entry.snapshot.tool_message_id == tool_message_id
+            })
+            .max_by_key(|entry| entry.snapshot.id.0)
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn respond_to_permission(
+        &mut self,
+        permission_id: AcpBackendPermissionId,
+        option_id: AcpBackendPermissionOptionId,
+        ctx: &mut ModelContext<Self>,
+    ) -> bool {
+        let Some(entry) = self.permissions.get_mut(&permission_id) else {
+            return false;
+        };
+        let Some(control) = entry.control.take() else {
+            return false;
+        };
+        let Some(session) = self.sessions.current(entry.snapshot.conversation_id) else {
+            entry.snapshot.state = AcpBackendPermissionState::Cancelled;
+            self.emit_permission_changed(permission_id, ctx);
+            return false;
+        };
+        if session.generation != control.generation {
+            entry.snapshot.state = AcpBackendPermissionState::Cancelled;
+            self.emit_permission_changed(permission_id, ctx);
+            return false;
+        }
+        let Some(option) = entry.snapshot.options.get(option_id.0) else {
+            entry.control = Some(control);
+            return false;
+        };
+        let Some(raw_option_id) = control.option_ids.get(option_id.0).cloned() else {
+            entry.control = Some(control);
+            return false;
+        };
+        let Some(state) = permission_state_for_option(option) else {
+            entry.control = Some(control);
+            return false;
+        };
+        entry.snapshot.state = state;
+        let request_id = control.request_id;
+        let handle = session.handle;
+        self.emit_permission_changed(permission_id, ctx);
+        let _ = ctx.spawn(
+            async move {
+                handle
+                    .respond_to_permission(
+                        request_id,
+                        AcpPermissionDecision::Selected {
+                            option_id: raw_option_id,
+                        },
+                    )
+                    .await
+            },
+            move |manager, result, ctx| {
+                if result.is_err() {
+                    manager.mark_permission_cancelled(permission_id, ctx);
+                }
+            },
+        );
+        true
+    }
+
+    pub fn cancel_permission(
+        &mut self,
+        permission_id: AcpBackendPermissionId,
+        ctx: &mut ModelContext<Self>,
+    ) -> bool {
+        let Some(entry) = self.permissions.get_mut(&permission_id) else {
+            return false;
+        };
+        let Some(control) = entry.control.take() else {
+            return false;
+        };
+        entry.snapshot.state = AcpBackendPermissionState::Cancelled;
+        let session = self.sessions.current(entry.snapshot.conversation_id);
+        self.emit_permission_changed(permission_id, ctx);
+        if let Some(session) = session
+            && session.generation == control.generation
+        {
+            let handle = session.handle;
+            let _ = ctx.spawn(
+                async move {
+                    handle
+                        .respond_to_permission(control.request_id, AcpPermissionDecision::Cancelled)
+                        .await
+                },
+                |_, _, _| {},
+            );
+        }
+        true
+    }
+
+    pub(crate) fn cancel_permissions_for_conversation(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let permission_ids = self
+            .permissions
+            .iter_mut()
+            .filter_map(|(permission_id, entry)| {
+                if entry.snapshot.conversation_id == conversation_id
+                    && entry.control.take().is_some()
+                {
+                    entry.snapshot.state = AcpBackendPermissionState::Cancelled;
+                    Some(*permission_id)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for permission_id in permission_ids {
+            self.emit_permission_changed(permission_id, ctx);
+        }
+    }
+
+    fn mark_permission_cancelled(
+        &mut self,
+        permission_id: AcpBackendPermissionId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(entry) = self.permissions.get_mut(&permission_id) else {
+            return;
+        };
+        entry.control = None;
+        entry.snapshot.state = AcpBackendPermissionState::Cancelled;
+        self.emit_permission_changed(permission_id, ctx);
+    }
+
+    fn emit_permission_changed(
+        &self,
+        permission_id: AcpBackendPermissionId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        ctx.emit(AcpSessionManagerEvent::PermissionChanged(permission_id));
+        ctx.notify();
+    }
+}
+
+fn acp_tool_message_id(tool_call_id: &str) -> String {
+    format!("local-acp:tool:{tool_call_id}")
+}
+
+fn normalize_permission_option_kind(
+    kind: AcpPermissionOptionKind,
+) -> AcpBackendPermissionOptionKind {
+    match kind {
+        AcpPermissionOptionKind::AllowOnce => AcpBackendPermissionOptionKind::AllowOnce,
+        AcpPermissionOptionKind::AllowAlways => AcpBackendPermissionOptionKind::AllowAlways,
+        AcpPermissionOptionKind::RejectOnce => AcpBackendPermissionOptionKind::RejectOnce,
+        AcpPermissionOptionKind::RejectAlways => AcpBackendPermissionOptionKind::RejectAlways,
+        AcpPermissionOptionKind::Unknown => AcpBackendPermissionOptionKind::Unknown,
+    }
+}
+
+fn permission_state_for_option(
+    option: &AcpBackendPermissionOption,
+) -> Option<AcpBackendPermissionState> {
+    if option.kind.is_allow() {
+        Some(AcpBackendPermissionState::Allowed {
+            option_name: option.name.clone(),
+        })
+    } else if option.kind.is_reject() {
+        Some(AcpBackendPermissionState::Denied {
+            option_name: option.name.clone(),
+        })
+    } else {
+        None
+    }
 }
 
 impl Entity for AcpSessionManager {
-    type Event = ();
+    type Event = AcpSessionManagerEvent;
 }
 
 impl SingletonEntity for AcpSessionManager {}
@@ -228,6 +603,7 @@ struct RunTurnRequest {
 
 pub(crate) struct LocalAcpResponseStream {
     id: ResponseStreamId,
+    conversation_id: AIConversationId,
     sessions: AcpSessionRegistry,
     cancelled: Arc<AtomicBool>,
     termination_started: Arc<AtomicBool>,
@@ -325,6 +701,7 @@ impl LocalAcpResponseStream {
 
         Self {
             id,
+            conversation_id,
             sessions,
             cancelled,
             termination_started,
@@ -452,16 +829,22 @@ impl LocalAcpResponseStream {
                     }),
                 ));
             }
-            AcpTurnEvent::ToolCallUpdated(update) => {
-                self.break_content_sequence();
-                let tool_call_id = update.tool_call_id.clone();
-                let snapshot = self.tool_calls.entry(tool_call_id.clone()).or_default();
-                apply_tool_call_update(snapshot, update);
+            AcpTurnEvent::ToolCallUpdated(update) => self.handle_tool_call_update(update, ctx),
+            AcpTurnEvent::PermissionRequested(request) => {
+                let is_duplicate = AcpSessionManager::as_ref(ctx)
+                    .has_pending_permission_for_tool_call(
+                        self.conversation_id,
+                        &request.tool_call.tool_call_id,
+                    );
+                if is_duplicate {
+                    AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                        manager.register_permission(self.conversation_id, request, ctx);
+                    });
+                    return;
+                }
+                self.handle_tool_call_update(request.tool_call.clone(), ctx);
                 ctx.emit(LocalAcpResponseStreamEvent::Backend(
-                    AgentBackendEvent::ToolCallUpdated(AgentBackendContentSnapshot {
-                        message_id: format!("local-acp:tool:{tool_call_id}"),
-                        markdown: format_tool_call(snapshot),
-                    }),
+                    AgentBackendEvent::PermissionRequested(request),
                 ));
             }
             AcpTurnEvent::UsageUpdated(usage) => {
@@ -493,6 +876,19 @@ impl LocalAcpResponseStream {
                 );
             }
         }
+    }
+
+    fn handle_tool_call_update(&mut self, update: AcpToolCallUpdate, ctx: &mut ModelContext<Self>) {
+        self.break_content_sequence();
+        let tool_call_id = update.tool_call_id.clone();
+        let snapshot = self.tool_calls.entry(tool_call_id.clone()).or_default();
+        apply_tool_call_update(snapshot, update);
+        ctx.emit(LocalAcpResponseStreamEvent::Backend(
+            AgentBackendEvent::ToolCallUpdated(AgentBackendContentSnapshot {
+                message_id: format!("local-acp:tool:{tool_call_id}"),
+                markdown: format_tool_call(snapshot),
+            }),
+        ));
     }
 
     fn break_content_sequence(&mut self) {

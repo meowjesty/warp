@@ -103,6 +103,69 @@ fn finish_reason_conversion_is_exhaustive() {
 }
 
 #[test]
+fn permission_option_mapping_is_exhaustive_and_unknown_fails_closed() {
+    let cases = [
+        (
+            AcpPermissionOptionKind::AllowOnce,
+            AcpBackendPermissionOptionKind::AllowOnce,
+        ),
+        (
+            AcpPermissionOptionKind::AllowAlways,
+            AcpBackendPermissionOptionKind::AllowAlways,
+        ),
+        (
+            AcpPermissionOptionKind::RejectOnce,
+            AcpBackendPermissionOptionKind::RejectOnce,
+        ),
+        (
+            AcpPermissionOptionKind::RejectAlways,
+            AcpBackendPermissionOptionKind::RejectAlways,
+        ),
+        (
+            AcpPermissionOptionKind::Unknown,
+            AcpBackendPermissionOptionKind::Unknown,
+        ),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(normalize_permission_option_kind(input), expected);
+    }
+    let unknown = AcpBackendPermissionOption {
+        id: AcpBackendPermissionOptionId(0),
+        name: "Future option".to_owned(),
+        kind: AcpBackendPermissionOptionKind::Unknown,
+    };
+    assert_eq!(permission_state_for_option(&unknown), None);
+}
+
+#[test]
+fn permission_option_state_preserves_adapter_label() {
+    let allowed = AcpBackendPermissionOption {
+        id: AcpBackendPermissionOptionId(0),
+        name: "Allow for this session".to_owned(),
+        kind: AcpBackendPermissionOptionKind::AllowAlways,
+    };
+    let denied = AcpBackendPermissionOption {
+        id: AcpBackendPermissionOptionId(1),
+        name: "Reject once".to_owned(),
+        kind: AcpBackendPermissionOptionKind::RejectOnce,
+    };
+
+    assert_eq!(
+        permission_state_for_option(&allowed),
+        Some(AcpBackendPermissionState::Allowed {
+            option_name: "Allow for this session".to_owned(),
+        })
+    );
+    assert_eq!(
+        permission_state_for_option(&denied),
+        Some(AcpBackendPermissionState::Denied {
+            option_name: "Reject once".to_owned(),
+        })
+    );
+}
+
+#[test]
 fn plan_markdown_is_deterministic() {
     let plan = AcpPlan {
         entries: vec![
@@ -129,6 +192,7 @@ fn plan_markdown_is_deterministic() {
 fn interleaved_tool_activity_starts_a_new_text_snapshot() {
     let mut stream = LocalAcpResponseStream {
         id: ResponseStreamId::new_for_test(),
+        conversation_id: AIConversationId::new(),
         sessions: AcpSessionRegistry::default(),
         cancelled: Arc::new(AtomicBool::new(false)),
         termination_started: Arc::new(AtomicBool::new(false)),

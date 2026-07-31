@@ -946,6 +946,38 @@ Exit criteria:
 - unknown/stale/cancelled requests fail closed
 - tool event ordering remains stable in restored transcript data
 
+#### Phase 4 result (2026-07-31)
+
+**Status:** complete for shared ACP permission control and inline tool activity in the GUI and TUI. Codex remains the sole tool executor; Warp advertises no client filesystem or terminal capabilities and only returns the exact adapter-provided permission decision.
+
+**Runtime and ordering**
+
+- `acp_client` normalizes `session/request_permission` into opaque process-local request IDs, exact adapter option IDs/names/kinds, and the associated tool update. Raw SDK responders and JSON-RPC IDs never leave the crate.
+- Permission callbacks use a separate bounded channel from ordinary turn updates so a saturated update queue cannot deadlock the adapter while it waits for a decision. Both channels carry per-turn sequence numbers assigned under the shared session lock and are merged back into callback order before reaching the app, preserving prior reasoning/text/tool transcript order.
+- A valid decision atomically removes the pending responder, validates that the selected raw option ID was advertised, and sends exactly one ACP response. Duplicate, unknown, stale, unsupported, closed, and overflowed requests fail closed. Invalid unadvertised selections do not consume the request, so it can still be explicitly cancelled.
+- Actor shutdown, turn cleanup, cancellation, process death, and queue overflow drain pending responders as cancelled. Normal completion establishes a shared-lock terminal barrier, closes both event channels, and rejects late callbacks before publishing `Finished`. Overflow is latched so a later permission cannot be surfaced after an earlier update has already been dropped.
+
+**Shared broker and lifecycle**
+
+- `AcpSessionManager` owns a non-serializable permission sidecar bound to conversation ID, ACP session generation, opaque runtime request ID, and the stable local tool message ID. No live control handle, ACP request/session ID, raw option ID, or decision state is written to conversation persistence.
+- The broker exposes safe pending/allowed/denied/cancelled snapshots to both frontends while retaining raw adapter option IDs only in the live control entry. Allowed and denied snapshots retain the exact adapter label selected by the user.
+- First valid decision wins. Session-generation checks reject stale clicks against a replacement adapter process. Unknown future option kinds remain visible but disabled, and duplicate concurrent requests for the same tool are cancelled rather than replacing and stranding the first actionable request.
+- Pending requests are cancelled on turn failure/cancellation and conversation close/delete/clear. Closed conversations release their in-memory permission sidecars. Restored conversations contain stable tool transcript rows but intentionally have no actionable permission state.
+
+**GUI and TUI behavior**
+
+- Both surfaces attach the permission card directly after the matching stable `local-acp:tool:<tool_call_id>` transcript row and invoke the same broker methods. Tool execution is never synthesized as a hosted `AIAgentActionType`, preventing Warp from executing a Codex-owned tool a second time.
+- The GUI uses retained existing `ActionButton` views and existing `SecondaryTheme`/`NakedTheme` styles. A pending ACP request participates in the existing blocked-input/focus predicate; resolution redraws the card without emitting another blocked-attention notification.
+- The TUI uses a retained `TuiOptionSelector`, exact adapter option order and labels, disabled unknown options, `Enter` to select, and `Esc` to cancel. The oldest pending broker request deterministically replaces the normal composer until resolved.
+- Both surfaces render pending, allowed, denied, and cancelled states. Permission state is deliberately process-local and is not reconstructed as actionable after restart.
+
+**Validation**
+
+- All 31 `acp_client` tests passed (9 unit, 8 compatibility, and 14 conversation-session tests). Deterministic wire coverage includes exact allow/reject/cancel responses, duplicate-response rejection, unadvertised-option rejection, reasoning-before-permission ordering, terminal-barrier cleanup, lifecycle cancellation, queue overflow, and child reaping.
+- All 12 focused Warp local-ACP backend tests passed. TUI coverage passed 2 permission-card tests (including full render-to-lines output), 49 Agent block tests, and 11 terminal-session state tests.
+- `./script/format` passed. Strict scoped Clippy passed for `acp_client`, `warp_tui`, and the Warp lib/tests with three build jobs; the broad frontend invocations allow only the pre-existing `deprecated` and `clippy::large-enum-variant` findings.
+- No live GUI or TUI visual verification was completed in this environment: `tmux` and `expect` were unavailable, and the available `script` fallback exited on stdin EOF before capturing a frame. Compile, unit, render-to-lines, formatting, and Clippy validation are used instead; this limitation should be closed during the dedicated GUI/TUI verification phases.
+
 ### Phase 5 — GUI configuration and selector
 
 Work:

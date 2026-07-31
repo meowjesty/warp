@@ -5,9 +5,47 @@ pub enum AcpTurnEvent {
     ReasoningDelta(AcpContentDelta),
     PlanUpdated(AcpPlan),
     ToolCallUpdated(AcpToolCallUpdate),
+    PermissionRequested(AcpPermissionRequest),
     UsageUpdated(AcpUsage),
     Finished(AcpFinishReason),
     Failed(AcpTurnFailure),
+}
+
+/// Process-local correlation token for an ACP permission request.
+///
+/// This value has no protocol meaning and must not be persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AcpPermissionRequestId(pub(crate) u64);
+
+/// A normalized permission request emitted while an ACP turn is active.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpPermissionRequest {
+    pub request_id: AcpPermissionRequestId,
+    pub tool_call: AcpToolCallUpdate,
+    pub options: Vec<AcpPermissionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    /// Opaque adapter-provided ID returned when this option is selected.
+    pub option_id: String,
+    pub name: String,
+    pub kind: AcpPermissionOptionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpPermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpPermissionDecision {
+    Selected { option_id: String },
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

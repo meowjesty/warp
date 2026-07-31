@@ -25,9 +25,10 @@ use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
 use anyhow::{Context, Result, anyhow};
 pub use error::{AcpError, AcpErrorKind};
 pub use event::{
-    AcpContentDelta, AcpCost, AcpFinishReason, AcpPlan, AcpPlanEntry, AcpPlanPriority,
-    AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus,
-    AcpTurnEvent, AcpTurnFailure, AcpUsage,
+    AcpContentDelta, AcpCost, AcpFinishReason, AcpPermissionDecision, AcpPermissionOption,
+    AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan, AcpPlanEntry,
+    AcpPlanPriority, AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind,
+    AcpToolLocation, AcpToolStatus, AcpTurnEvent, AcpTurnFailure, AcpUsage,
 };
 use serde::Serialize;
 use serde_json::json;

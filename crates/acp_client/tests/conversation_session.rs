@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use acp_client::{
-    AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPlanPriority,
-    AcpPlanStatus, AcpSessionStart, AcpTimeouts, AcpToolKind, AcpToolStatus, AcpTurnEvent,
-    AcpTurnEvents,
+    AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPermissionDecision,
+    AcpPermissionOptionKind, AcpPlanPriority, AcpPlanStatus, AcpSessionStart, AcpTimeouts,
+    AcpToolKind, AcpToolStatus, AcpTurnEvent, AcpTurnEvents,
 };
 use command::blocking::Command;
 use serde_json::Value;
@@ -212,6 +212,137 @@ async fn normalizes_reasoning_text_plan_tool_usage_and_finish() {
         Some(&AcpTurnEvent::Finished(AcpFinishReason::EndTurn))
     );
 
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn permission_request_exposes_exact_options_and_accepts_one_response() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+    let events = session
+        .prompt("permission please")
+        .await
+        .expect("send permission prompt");
+
+    let mut events_before_permission = Vec::new();
+    let request = loop {
+        match events.recv().await.expect("permission event") {
+            AcpTurnEvent::PermissionRequested(request) => break request,
+            event => events_before_permission.push(event),
+        }
+    };
+    assert_eq!(events_before_permission.len(), 1);
+    assert!(matches!(
+        &events_before_permission[0],
+        AcpTurnEvent::ReasoningDelta(delta) if delta.text == "fixture thought"
+    ));
+    assert_eq!(request.tool_call.tool_call_id, "fixture-tool");
+    assert_eq!(request.tool_call.title.as_deref(), Some("Fixture tool"));
+    assert_eq!(request.options.len(), 2);
+    assert_eq!(request.options[0].name, "Allow once");
+    assert_eq!(request.options[0].kind, AcpPermissionOptionKind::AllowOnce);
+    assert_eq!(request.options[1].name, "Reject");
+    assert_eq!(request.options[1].kind, AcpPermissionOptionKind::RejectOnce);
+
+    session
+        .respond_to_permission(
+            request.request_id,
+            AcpPermissionDecision::Selected {
+                option_id: request.options[0].option_id.clone(),
+            },
+        )
+        .await
+        .expect("select advertised permission option");
+    let duplicate = session
+        .respond_to_permission(request.request_id, AcpPermissionDecision::Cancelled)
+        .await
+        .expect_err("permission request must resolve exactly once");
+    assert_eq!(duplicate.kind, AcpErrorKind::Closed);
+
+    let mut all_events = events_before_permission;
+    all_events.extend(collect_turn(events).await);
+    assert!(all_events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::ReasoningDelta(delta) if delta.text == "fixture thought"
+    )));
+    assert!(all_events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::TextDelta(delta) if delta.text == "permission granted"
+    )));
+    assert_eq!(
+        all_events.last(),
+        Some(&AcpTurnEvent::Finished(AcpFinishReason::EndTurn))
+    );
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn permission_request_returns_the_exact_reject_option() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+    let events = session
+        .prompt("permission please")
+        .await
+        .expect("send permission prompt");
+    let request = loop {
+        if let AcpTurnEvent::PermissionRequested(request) =
+            events.recv().await.expect("permission event")
+        {
+            break request;
+        }
+    };
+    session
+        .respond_to_permission(
+            request.request_id,
+            AcpPermissionDecision::Selected {
+                option_id: request.options[1].option_id.clone(),
+            },
+        )
+        .await
+        .expect("select exact rejection option");
+
+    let remaining = collect_turn(events).await;
+    assert!(remaining.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::TextDelta(delta) if delta.text == "permission denied"
+    )));
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn permission_request_rejects_unadvertised_option_without_consuming_request() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+    let events = session
+        .prompt("permission please")
+        .await
+        .expect("send permission prompt");
+    let request = loop {
+        if let AcpTurnEvent::PermissionRequested(request) =
+            events.recv().await.expect("permission event")
+        {
+            break request;
+        }
+    };
+
+    let error = session
+        .respond_to_permission(
+            request.request_id,
+            AcpPermissionDecision::Selected {
+                option_id: "not-advertised".to_owned(),
+            },
+        )
+        .await
+        .expect_err("unadvertised option must fail closed");
+    assert_eq!(error.kind, AcpErrorKind::InvalidConfiguration);
+    session
+        .respond_to_permission(request.request_id, AcpPermissionDecision::Cancelled)
+        .await
+        .expect("request remains cancellable after invalid selection");
+    let _ = collect_turn(events).await;
     session.shutdown().await.expect("shut down fixture actor");
 }
 
@@ -427,6 +558,7 @@ fn event_kind(event: &AcpTurnEvent) -> &'static str {
         AcpTurnEvent::ReasoningDelta(_) => "reasoning",
         AcpTurnEvent::PlanUpdated(_) => "plan",
         AcpTurnEvent::ToolCallUpdated(_) => "tool",
+        AcpTurnEvent::PermissionRequested(_) => "permission",
         AcpTurnEvent::UsageUpdated(_) => "usage",
         AcpTurnEvent::Finished(_) => "finished",
         AcpTurnEvent::Failed(_) => "failed",

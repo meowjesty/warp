@@ -1,3 +1,5 @@
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+pub(crate) mod acp_permission;
 pub(crate) mod ask_user_question_view;
 pub(super) mod aws_bedrock_credentials_error;
 pub(crate) mod code_diff_view;

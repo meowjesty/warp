@@ -3118,6 +3118,11 @@ impl BlocklistAIController {
                         );
                     });
                 }
+                AgentBackendEvent::PermissionRequested(request) => {
+                    AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                        manager.register_permission(conversation_id, request.clone(), ctx);
+                    });
+                }
                 AgentBackendEvent::UsageUpdated(usage) => {
                     BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
                         history.update_local_backend_usage(
@@ -3130,6 +3135,9 @@ impl BlocklistAIController {
                     });
                 }
                 AgentBackendEvent::Finished(reason) => {
+                    AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                        manager.cancel_permissions_for_conversation(conversation_id, ctx);
+                    });
                     match reason {
                         AgentBackendFinishReason::EndTurn => {
                             BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
@@ -3190,6 +3198,9 @@ impl BlocklistAIController {
                     );
                 }
                 AgentBackendEvent::Failed { message } => {
+                    AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                        manager.cancel_permissions_for_conversation(conversation_id, ctx);
+                    });
                     self.mark_local_acp_response_failed(&stream_id, conversation_id, message, ctx);
                     self.finish_local_acp_response_stream(
                         &stream_id,
@@ -3200,6 +3211,9 @@ impl BlocklistAIController {
                 }
             },
             LocalAcpResponseStreamEvent::Cancelled { reason, .. } => {
+                AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                    manager.cancel_permissions_for_conversation(conversation_id, ctx);
+                });
                 self.mark_local_acp_response_cancelled(&stream_id, conversation_id, *reason, ctx);
                 self.finish_local_acp_response_stream(
                     &stream_id,

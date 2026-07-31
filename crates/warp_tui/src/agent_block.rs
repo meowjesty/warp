@@ -18,7 +18,8 @@ use parking_lot::FairMutex;
 use warp::tui_export::{
     AIActionStatus, AIAgentAction, AIAgentActionId, AIAgentActionType, AIAgentExchangeId,
     AIAgentOutputMessageType, AIAgentText, AIAgentTextSection, AIAgentTodo, AIBlockModel,
-    AIBlockModelHelper, AIBlockOutputStatus, AIConversationId, BlockId, BlocklistAIActionEvent,
+    AIBlockModelHelper, AIBlockOutputStatus, AIConversationId, AcpBackendPermissionId,
+    AcpSessionManager, AcpSessionManagerEvent, BlockId, BlocklistAIActionEvent,
     BlocklistAIActionModel, BlocklistAIHistoryModel, CancellationReason,
     FAILED_OUTPUT_USAGE_NOTICE_TEXT, FailedOutputPresentation, MessageId, ModelEvent,
     ModelEventDispatcher, ReceivedMessageDisplay, RenderableAIError, SummarizationType,
@@ -37,6 +38,7 @@ use warpui_core::{
     ViewHandle,
 };
 
+use super::tui_acp_permission_view::{TuiAcpPermissionView, TuiAcpPermissionViewEvent};
 use super::tui_ask_question_view::{TuiAskQuestionView, TuiAskQuestionViewEvent};
 use super::tui_file_edits_view::{TuiFileEditsView, TuiFileEditsViewEvent};
 use super::tui_generic_tool_call_view::{TuiGenericToolCallView, TuiGenericToolCallViewEvent};
@@ -95,6 +97,7 @@ enum TuiAIBlockSection {
     /// An agent tool call, rendered by a registered rich child view when one
     /// exists and by the fallback status row otherwise.
     ToolCall(Box<AIAgentAction>),
+    AcpPermission(AcpBackendPermissionId),
     /// A reasoning ("thinking") segment, rendered as a collapsible block.
     Thinking {
         message_id: MessageId,
@@ -375,6 +378,7 @@ pub(super) struct TuiAIBlock {
     /// Populated by [`Self::sync_action_views`]; stateless tool calls never
     /// get entries here.
     action_views: HashMap<AIAgentActionId, TuiToolCallView>,
+    acp_permission_views: HashMap<String, ViewHandle<TuiAcpPermissionView>>,
     /// Persistent editor-backed children for code and Mermaid sections.
     code_block_views: HashMap<TuiCodeBlockKey, ViewHandle<TuiCodeBlockView>>,
     /// Whether the exchange's output contains any todo-operation message,
@@ -415,6 +419,7 @@ impl TuiAIBlock {
             out_of_credits_hover_state: MouseStateHandle::default(),
             action_ids: HashSet::new(),
             action_views: HashMap::new(),
+            acp_permission_views: HashMap::new(),
             code_block_views: HashMap::new(),
             renders_todos: false,
             is_restored_for_telemetry,
@@ -424,6 +429,7 @@ impl TuiAIBlock {
             last_measured_width: Cell::new(None),
         };
         block.sync_action_views(&action_model, ctx);
+        block.sync_acp_permission_views(ctx);
         block.sync_code_block_views(ctx);
 
         ctx.subscribe_to_model(
@@ -460,6 +466,23 @@ impl TuiAIBlock {
             });
         }
 
+        if ctx.has_singleton_model::<AcpSessionManager>() {
+            ctx.subscribe_to_model(
+                &AcpSessionManager::handle(ctx),
+                |me, _, event: &AcpSessionManagerEvent, ctx| {
+                    let AcpSessionManagerEvent::PermissionChanged(permission_id) = event;
+                    let applies = AcpSessionManager::as_ref(ctx)
+                        .permission(*permission_id)
+                        .is_some_and(|permission| permission.conversation_id == me.conversation_id);
+                    if applies {
+                        me.sync_acp_permission_views(ctx);
+                        ctx.emit(TuiAIBlockEvent::BlockingStateChanged);
+                        me.invalidate_layout(ctx);
+                    }
+                },
+            );
+        }
+
         ctx.subscribe_to_model(model_events, |me, _, event, ctx| {
             let (block_id, should_schedule_auto_expand) = match event {
                 ModelEvent::AfterBlockStarted { block_id, .. } => (block_id, true),
@@ -483,6 +506,7 @@ impl TuiAIBlock {
             Box::new(move |me, ctx| {
                 me.record_output_telemetry(ctx);
                 me.sync_action_views(&action_model, ctx);
+                me.sync_acp_permission_views(ctx);
                 me.sync_code_block_views(ctx);
                 // The presenter caches this block's rendered element; new
                 // output must invalidate both the view and its canonical
@@ -855,6 +879,17 @@ impl TuiAIBlock {
         &self,
         ctx: &AppContext,
     ) -> Option<BlockingInputSource> {
+        if ctx.has_singleton_model::<AcpSessionManager>()
+            && let Some(permission) = AcpSessionManager::as_ref(ctx)
+                .pending_permission_for_conversation(self.conversation_id)
+            && let Some(view) = self
+                .acp_permission_views
+                .get(&permission.tool_message_id)
+                .filter(|view| view.as_ref(ctx).matches(permission.id))
+        {
+            return Some(BlockingInputSource::AcpPermission(view.clone()));
+        }
+
         let action_model = self.action_model.as_ref(ctx);
         let pending = action_model.get_pending_action(ctx)?;
         let action_id = pending.id.clone();
@@ -890,6 +925,51 @@ impl TuiAIBlock {
                 .map(BlockingInputSource::Permission),
             // Plan tool views render inline and never replace the input.
             TuiToolCallView::Plan(_) => None,
+        }
+    }
+
+    fn sync_acp_permission_views(&mut self, ctx: &mut ViewContext<Self>) {
+        if !ctx.has_singleton_model::<AcpSessionManager>() {
+            return;
+        }
+        let mut permissions = Vec::new();
+        if let Some(output) = self.block_model.status(ctx).output_to_render() {
+            for message in &output.get().messages {
+                if !matches!(message.message, AIAgentOutputMessageType::Text(_)) {
+                    continue;
+                }
+                if let Some(permission) = AcpSessionManager::as_ref(ctx)
+                    .permission_for_message(self.conversation_id, &message.id)
+                {
+                    permissions.push(permission);
+                }
+            }
+        }
+
+        let active_message_ids = permissions
+            .iter()
+            .map(|permission| permission.tool_message_id.clone())
+            .collect::<HashSet<_>>();
+        self.acp_permission_views
+            .retain(|message_id, _| active_message_ids.contains(message_id));
+        for permission in permissions {
+            let needs_view = self
+                .acp_permission_views
+                .get(&permission.tool_message_id)
+                .is_none_or(|view| !view.as_ref(ctx).matches(permission.id));
+            if !needs_view {
+                continue;
+            }
+            let message_id = permission.tool_message_id.clone();
+            let view = ctx.add_tui_view(|ctx| TuiAcpPermissionView::new(permission, ctx));
+            ctx.subscribe_to_view(&view, |me, _, event, ctx| match event {
+                TuiAcpPermissionViewEvent::BlockingStateChanged => {
+                    ctx.emit(TuiAIBlockEvent::BlockingStateChanged);
+                    me.invalidate_layout(ctx);
+                }
+                TuiAcpPermissionViewEvent::LayoutChanged => me.invalidate_layout(ctx),
+            });
+            self.acp_permission_views.insert(message_id, view);
         }
     }
 
@@ -1337,6 +1417,7 @@ impl TuiAIBlock {
                     }
                 }
             }
+            TuiAIBlockSection::AcpPermission(_) => return None,
             TuiAIBlockSection::Thinking {
                 message_id,
                 finished_duration,
@@ -1438,6 +1519,11 @@ impl TuiAIBlock {
                                 .into_iter()
                                 .map(TuiAIBlockSection::RichText),
                         );
+                        if let Some(view) = self.acp_permission_views.get(&*message.id) {
+                            sections.push(TuiAIBlockSection::AcpPermission(
+                                view.as_ref(app).permission_id(),
+                            ));
+                        }
                     }
                     AIAgentOutputMessageType::Action(action) => {
                         // WaitForEvents renders nothing, matching the GUI.
@@ -1711,6 +1797,16 @@ impl TuiAIBlock {
                         }
                     },
                 },
+                TuiAIBlockSection::AcpPermission(permission_id) => {
+                    let view = self
+                        .acp_permission_views
+                        .values()
+                        .find(|view| view.as_ref(app).matches(*permission_id));
+                    match view {
+                        Some(view) => TuiChildView::new(view).finish(),
+                        None => TuiText::new("Permission request expired").finish(),
+                    }
+                }
                 TuiAIBlockSection::Thinking {
                     message_id,
                     finished_duration,
@@ -1828,6 +1924,7 @@ fn section_logical_text(section: &TuiAIBlockSection) -> Option<String> {
             | TuiRichTextSection::Image { .. },
         ) => None,
         TuiAIBlockSection::ToolCall(_)
+        | TuiAIBlockSection::AcpPermission(_)
         | TuiAIBlockSection::Thinking { .. }
         | TuiAIBlockSection::Summarization { .. }
         | TuiAIBlockSection::TodoList { .. }
@@ -1853,6 +1950,7 @@ impl TuiView for TuiAIBlock {
         self.action_views
             .values()
             .map(|view| view.view_id())
+            .chain(self.acp_permission_views.values().map(|view| view.id()))
             .chain(self.code_block_views.values().map(|view| view.id()))
             .collect()
     }

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use acp_client::{
-    AcpConversationSession, AcpFinishReason, AcpLaunchConfig, AcpSessionHandle, AcpTurnEvent,
+    AcpConversationSession, AcpFinishReason, AcpLaunchConfig, AcpPermissionDecision,
+    AcpSessionHandle, AcpTurnEvent,
 };
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -72,6 +73,13 @@ async fn run_turn(session: &AcpSessionHandle, prompt: String) -> Result<TurnSumm
             AcpTurnEvent::ReasoningDelta(_) => summary.reasoning_updates += 1,
             AcpTurnEvent::PlanUpdated(_) => summary.plan_updates += 1,
             AcpTurnEvent::ToolCallUpdated(_) => summary.tool_updates += 1,
+            AcpTurnEvent::PermissionRequested(request) => {
+                summary.permission_requests += 1;
+                session
+                    .respond_to_permission(request.request_id, AcpPermissionDecision::Cancelled)
+                    .await
+                    .context("cancel ACP permission request")?;
+            }
             AcpTurnEvent::UsageUpdated(_) => summary.usage_updates += 1,
             AcpTurnEvent::Finished(reason) => {
                 summary.finish_reason = Some(finish_reason_name(reason));
@@ -104,6 +112,7 @@ struct TurnSummary {
     reasoning_updates: usize,
     plan_updates: usize,
     tool_updates: usize,
+    permission_requests: usize,
     usage_updates: usize,
     finish_reason: Option<&'static str>,
 }

@@ -129,6 +129,7 @@ use crate::terminal_use::{
 };
 use crate::transcript_view::{TuiTranscriptView, TuiTranscriptViewEvent};
 use crate::transient_hint::TransientHint;
+use crate::tui_acp_permission_view::TuiAcpPermissionView;
 use crate::tui_ask_question_view::TuiAskQuestionView;
 use crate::tui_builder::TuiUiBuilder;
 use crate::tui_cli_subagent_view::{HAND_BACK_KEY_BINDING, TuiCLISubagentView};
@@ -232,6 +233,8 @@ pub(super) enum BlockingInputSource {
     AskQuestion(ViewHandle<TuiAskQuestionView>),
     /// A standard Yes/No/Other permission request.
     Permission(ViewHandle<TuiPermissionPrompt>),
+    /// An adapter-provided ACP permission request.
+    AcpPermission(ViewHandle<TuiAcpPermissionView>),
     /// The specialized orchestration configuration request.
     Orchestration(ViewHandle<TuiOrchestrationBlock>),
     /// A local-to-cloud handoff configuration or result card.
@@ -248,6 +251,7 @@ impl BlockingInputSource {
             Self::LongRunningCommand => None,
             Self::AskQuestion(view) => Some(TuiChildView::new(&view).finish()),
             Self::Permission(view) => Some(TuiChildView::new(&view).finish()),
+            Self::AcpPermission(view) => Some(TuiChildView::new(&view).finish()),
             Self::Orchestration(view) => Some(TuiChildView::new(&view).finish()),
             Self::Handoff(view) => Some(TuiChildView::new(&view).finish()),
         }
@@ -999,6 +1003,7 @@ impl TuiTerminalSessionView {
             BlockingInputSource::LongRunningCommand => ctx.focus_self(),
             BlockingInputSource::AskQuestion(view) => ctx.focus(&view),
             BlockingInputSource::Permission(view) => ctx.focus(&view),
+            BlockingInputSource::AcpPermission(view) => ctx.focus(&view),
             BlockingInputSource::Orchestration(view) => ctx.focus(&view),
             BlockingInputSource::Handoff(view) => ctx.focus(&view),
         }
