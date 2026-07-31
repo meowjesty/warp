@@ -34,9 +34,9 @@ use crate::ai::agent::task::TaskId;
 use crate::ai::agent::task::helper::{MessageExt, ToolCallExt};
 use crate::ai::agent::todos::AIAgentTodoList;
 use crate::ai::agent::{
-    AIAgentActionId, AIAgentExchange, AIAgentExchangeId, AIAgentInput, AIAgentOutputStatus,
-    AIAgentTodoId, CancellationReason, FinishedAIAgentOutput, MessageId, RenderableAIError,
-    RequestCost, Suggestions,
+    AIAgentActionId, AIAgentExchange, AIAgentExchangeId, AIAgentInput, AIAgentOutputMessage,
+    AIAgentOutputStatus, AIAgentTodoId, CancellationReason, FinishedAIAgentOutput, MessageId,
+    RenderableAIError, RequestCost, Suggestions,
 };
 use crate::ai::artifacts::Artifact;
 use crate::ai::document::ai_document_model::AIDocumentModel;
@@ -1364,6 +1364,61 @@ impl BlocklistAIHistoryModel {
                 });
             }
         }
+    }
+
+    pub fn initialize_local_output_for_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        conversation_id: AIConversationId,
+        terminal_surface_id: EntityId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(conversation) = self.conversations_by_id.get_mut(&conversation_id) else {
+            return;
+        };
+        if let Err(error) = conversation.initialize_local_output_for_response_stream(
+            stream_id,
+            terminal_surface_id,
+            ctx,
+        ) {
+            log::warn!("Failed to initialize local Agent output: {error}");
+        }
+    }
+
+    pub fn upsert_output_message_for_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        conversation_id: AIConversationId,
+        terminal_surface_id: EntityId,
+        message: AIAgentOutputMessage,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(conversation) = self.conversations_by_id.get_mut(&conversation_id) else {
+            return;
+        };
+        if let Err(error) = conversation.upsert_output_message_for_response_stream(
+            stream_id,
+            message,
+            terminal_surface_id,
+            ctx,
+        ) {
+            log::warn!("Failed to update local Agent output: {error}");
+        }
+    }
+
+    pub fn update_local_backend_usage(
+        &mut self,
+        conversation_id: AIConversationId,
+        used_tokens: u64,
+        context_window_tokens: u64,
+        cost_in_cents: Option<f32>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(conversation) = self.conversations_by_id.get_mut(&conversation_id) else {
+            return;
+        };
+        conversation.update_local_backend_usage(used_tokens, context_window_tokens, cost_in_cents);
+        ctx.emit(BlocklistAIHistoryEvent::ConversationUsageMetadataUpdated { conversation_id });
     }
 
     pub fn initialize_output_for_response_stream(

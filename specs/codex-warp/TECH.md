@@ -785,6 +785,93 @@ Exit criteria:
 - cancelling the turn sends ACP cancellation and leaves no child process behind
 - hosted controller tests remain unchanged or are ported without behavior drift
 
+#### Phase 2 result (2026-07-31)
+
+**Status:** complete for the native Linux implementation. Durable backend/session
+identity remains Phase 3, interactive permissions remain Phase 4, and Windows job
+objects plus cross-platform process hardening remain Phase 8.
+
+**Runtime and lifecycle**
+
+- Promoted `crates/acp_client` from a one-turn compatibility spike to a UI-independent
+  conversation actor. It uses the official SDK schema and dispatcher with a Warp-owned
+  stdio launcher that clears the inherited environment and restores only a reviewed
+  baseline for executable lookup, home/profile and Codex state, temporary files, locale,
+  TLS/proxy settings, and DBus/XDG locations. API keys and unrelated Warp environment
+  values are not inherited. The launcher also drains and discards bounded stderr input,
+  rejects protocol frames larger than 8 MiB, initializes ACP V1, requires the Codex
+  adapter's sanitized `chat-gpt` auth status, and creates one session per live conversation.
+- Normal follow-up prompts reuse the same child, JSON-RPC connection, and ACP session.
+  Prompt commands and update channels are bounded, while terminal control events have
+  independent capacity so cancellation and process cleanup cannot deadlock behind a full
+  update queue. Queued updates are drained before the terminal event, only one turn may
+  be active, and the runtime applies stage-specific initialization, auth, session,
+  prompt, cancellation, and shutdown timeouts.
+- A process owner and cancellation handle are registered immediately after spawn, before
+  initialize, authentication, or session creation completes. Cancellation can interrupt
+  each handshake stage, sends `session/cancel` for active prompts, resolves ACP permission
+  requests as cancelled, terminates the actor, and kills the Unix process group when
+  necessary. Cancelled and fatal terminal events reach the controller only after successful
+  process cleanup; cleanup failure produces a backend failure instead of a false terminal
+  result. Phase 2 intentionally denies permission requests rather than auto-approving them;
+  the shared interactive permission broker is Phase 4.
+
+**Controller and normalized history path**
+
+- Added a backend-neutral `AgentBackendEvent` stream below `BlocklistAIController`.
+  An app-singleton session manager atomically owns one live/launching actor per
+  `AIConversationId` across controllers, uses opaque generations so stale streams cannot
+  evict replacements, and shuts sessions down for terminal-scoped removals/clears and
+  terminal-less history deletion. ACP protocol notifications are normalized in
+  `acp_client`, accumulated into stable
+  text/reasoning/plan/tool snapshots in the app ACP adapter, and converted to shared
+  `AIAgentOutputMessage` values only at the controller-owned history boundary. The
+  transport has no WarpUI or history-model dependency.
+- Preserved the existing hosted `ResponseStream`, hosted credential refresh, retry,
+  network recovery, shared-session forwarding, telemetry, and server-event handling.
+  `PendingResponseStreams` now owns either hosted or local handles behind the same
+  registration/cancellation interface without translating hosted server-only actions
+  into ACP events.
+- Local text and reasoning use the existing shared output renderers in both GUI and TUI.
+  Until richer backend-generic tool rows are added, plan and Codex-owned tool snapshots
+  use deterministic markdown messages through that same shared history path; they are
+  never converted into executable Warp actions. ACP usage records context-window
+  occupancy and optional provider cost without fabricating Warp credits or per-turn
+  input/output token counts.
+- Added an internal configuration path that defaults to an already-installed
+  `codex-acp` executable with no arguments. Bare executable names are resolved to an
+  absolute executable only through absolute `PATH` entries, so `.` or another relative
+  entry cannot select checkout-local code. Developers may override the executable and
+  argv without a shell through `WARP_ACP_COMMAND` and `WARP_ACP_ARGS_JSON`; the pinned
+  `npx -y @agentclientprotocol/codex-acp@1.1.7` path is therefore explicit opt-in rather
+  than silent network execution. Until the polished executable/argv confirmation flow is
+  added, app execution also requires the explicit development opt-in
+  `WARP_ENABLE_LOCAL_ACP=1`; command/argument overrides alone never cause a launch.
+  Polished, device-local per-agent approval remains a later UI phase.
+
+**Validation**
+
+- Passed all 23 `acp_client` tests: the original eight compatibility cases, seven
+  production session cases, and eight runtime/process unit cases. Coverage includes two
+  turns on one PID/session, reviewed-environment isolation, absolute-path executable
+  resolution, exact normalized event ordering, cancellation during initialize/auth/session
+  creation, exact draining of a full 64-entry update queue, overflow failure only after
+  child reaping, cleanup-failure precedence over protocol failures, malformed/EOF
+  behavior, timeouts, frame limits, and PID-verified reaping.
+- Passed `cargo check -p warp --features tui --tests`, focused local-backend/history tests,
+  `cargo clippy -p acp_client --all-targets -- -D warnings`, and Warp Clippy with only the
+  documented unrelated `large_enum_variant` and two deprecated `try_next` diagnostics
+  allowed.
+- The sanitized production-runtime probe succeeded against pinned `codex-acp` for an
+  initial prompt and follow-up on the same actor with API-key variables absent; both turns
+  ended normally and emitted text plus usage updates. Probe output contained only event
+  counts and stop reasons.
+- A live `warp-tui-oss` controller-path capture was attempted twice with the documented
+  `script` fallback because `tmux` is unavailable. The nested PTY could not complete
+  Warp's terminal-capability probe, so no live transcript claim is made. The shared
+  history conversion is covered by focused tests, but an interactive GUI/TUI smoke test
+  remains recommended when a suitable terminal driver is available.
+
 ### Phase 3 — Backend selection and local conversation persistence
 
 Work:

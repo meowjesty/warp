@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, ContentBlock, ContentChunk, Implementation, InitializeResponse,
-    LoadSessionResponse, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptResponse, RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason,
-    TextContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    AgentCapabilities, ContentBlock, ContentChunk, Cost, Implementation, InitializeResponse,
+    LoadSessionResponse, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan,
+    PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptResponse, RequestPermissionRequest,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
@@ -22,6 +23,9 @@ enum Behavior {
     Normal,
     MalformedOnPrompt,
     EofOnPrompt,
+    HangOnInitialize,
+    HangOnAuthentication,
+    HangOnNewSession,
     HangOnPrompt,
 }
 
@@ -33,6 +37,10 @@ struct Args {
     /// Optional test-only path that receives this fixture's process ID.
     #[arg(long)]
     pid_file: Option<PathBuf>,
+
+    /// Optional test-only path that records whether forbidden keys reached the fixture.
+    #[arg(long)]
+    env_report_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -41,6 +49,19 @@ async fn main() -> Result<()> {
     if let Some(pid_file) = &args.pid_file {
         std::fs::write(pid_file, std::process::id().to_string())
             .with_context(|| format!("write fixture PID to {}", pid_file.display()))?;
+    }
+    if let Some(env_report_file) = &args.env_report_file {
+        let report = json!({
+            "openaiApiKeyPresent": std::env::var_os("OPENAI_API_KEY").is_some(),
+            "codexApiKeyPresent": std::env::var_os("CODEX_API_KEY").is_some(),
+            "unrelatedSecretPresent": std::env::var_os("ACP_UNRELATED_SECRET").is_some(),
+        });
+        std::fs::write(env_report_file, serde_json::to_vec(&report)?).with_context(|| {
+            format!(
+                "write fixture environment report to {}",
+                env_report_file.display()
+            )
+        })?;
     }
 
     let stdin = tokio::io::stdin();
@@ -58,12 +79,18 @@ async fn main() -> Result<()> {
 
         match method {
             "initialize" => {
+                if matches!(args.behavior, Behavior::HangOnInitialize) {
+                    future::pending::<()>().await;
+                }
                 let result = InitializeResponse::new(ProtocolVersion::V1)
                     .agent_capabilities(AgentCapabilities::new().load_session(true))
                     .agent_info(Implementation::new("warp-acp-echo-fixture", "0.1.0"));
                 write_response(&mut writer, required_id(id, method)?, result).await?;
             }
             "authentication/status" => {
+                if matches!(args.behavior, Behavior::HangOnAuthentication) {
+                    future::pending::<()>().await;
+                }
                 write_response(
                     &mut writer,
                     required_id(id, method)?,
@@ -72,6 +99,9 @@ async fn main() -> Result<()> {
                 .await?;
             }
             "session/new" => {
+                if matches!(args.behavior, Behavior::HangOnNewSession) {
+                    future::pending::<()>().await;
+                }
                 write_response(
                     &mut writer,
                     required_id(id, method)?,
@@ -109,6 +139,11 @@ async fn main() -> Result<()> {
                 }
                 Behavior::EofOnPrompt => return Ok(()),
                 Behavior::HangOnPrompt => future::pending::<()>().await,
+                Behavior::HangOnInitialize
+                | Behavior::HangOnAuthentication
+                | Behavior::HangOnNewSession => {
+                    bail!("handshake-only fixture behavior reached session/prompt")
+                }
             },
             other => bail!("fixture received unsupported method {other}"),
         }
@@ -149,6 +184,52 @@ async fn handle_prompt(
         return Ok(());
     }
 
+    if prompt.contains("overflow event queue") {
+        // The thought update above plus these 64 text updates exceed the
+        // production runtime's 64-entry update channel by exactly one.
+        for index in 0..64 {
+            write_session_update(
+                writer,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!("overflow update {index}")),
+                ))),
+            )
+            .await?;
+        }
+        wait_for_cancel(lines).await?;
+        write_response(
+            writer,
+            request_id,
+            PromptResponse::new(StopReason::Cancelled),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if prompt.contains("fill event queue") {
+        // The production runtime's update channel holds 64 entries. The thought
+        // update above plus these 63 text updates fill it exactly without
+        // triggering overflow, allowing cancellation to prove that terminal
+        // control and process reaping do not depend on update consumption.
+        for index in 0..63 {
+            write_session_update(
+                writer,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!("queued update {index}")),
+                ))),
+            )
+            .await?;
+        }
+        wait_for_cancel(lines).await?;
+        write_response(
+            writer,
+            request_id,
+            PromptResponse::new(StopReason::Cancelled),
+        )
+        .await?;
+        return Ok(());
+    }
+
     if prompt.contains("cancel") {
         wait_for_cancel(lines).await?;
         write_response(
@@ -160,6 +241,10 @@ async fn handle_prompt(
         return Ok(());
     }
 
+    if prompt.contains("normalize") {
+        write_normalization_updates(writer).await?;
+    }
+
     write_session_update(
         writer,
         SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
@@ -168,6 +253,49 @@ async fn handle_prompt(
     )
     .await?;
     write_response(writer, request_id, PromptResponse::new(StopReason::EndTurn)).await
+}
+
+async fn write_normalization_updates(writer: &mut BufWriter<Stdout>) -> Result<()> {
+    write_session_update(
+        writer,
+        SessionUpdate::Plan(Plan::new(vec![
+            PlanEntry::new(
+                "Inspect the fixture",
+                PlanEntryPriority::High,
+                PlanEntryStatus::Completed,
+            ),
+            PlanEntry::new(
+                "Report normalized output",
+                PlanEntryPriority::Medium,
+                PlanEntryStatus::InProgress,
+            ),
+        ])),
+    )
+    .await?;
+    write_session_update(
+        writer,
+        SessionUpdate::ToolCall(
+            ToolCall::new("fixture-normalize-tool", "Normalize fixture output")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress),
+        ),
+    )
+    .await?;
+    write_session_update(
+        writer,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "fixture-normalize-tool",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .content(vec!["fixture tool output".into()]),
+        )),
+    )
+    .await?;
+    write_session_update(
+        writer,
+        SessionUpdate::UsageUpdate(UsageUpdate::new(128, 4096).cost(Cost::new(0.0, "USD"))),
+    )
+    .await
 }
 
 async fn request_permission(

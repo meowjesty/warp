@@ -1,0 +1,893 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::schema::v1::{
+    CancelNotification, ClientRequest, ContentBlock, ErrorCode, ExtRequest, Implementation,
+    InitializeRequest, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolKind,
+};
+use agent_client_protocol::{Agent, ConnectionTo};
+use futures::FutureExt;
+use serde_json::json;
+
+use crate::AcpError;
+use crate::error::AcpErrorKind;
+use crate::event::{
+    AcpContentDelta, AcpCost, AcpFinishReason, AcpPlan, AcpPlanEntry, AcpPlanPriority,
+    AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus,
+    AcpTurnEvent, AcpTurnFailure, AcpUsage,
+};
+use crate::process::{PROCESS_ERROR_CODE, ProcessTransport};
+
+const COMMAND_CHANNEL_CAPACITY: usize = 8;
+const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// Timeout controls for a production ACP conversation session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpTimeouts {
+    pub initialize: Duration,
+    pub authentication: Duration,
+    pub new_session: Duration,
+    pub prompt: Duration,
+    pub cancellation_grace: Duration,
+    pub shutdown_grace: Duration,
+}
+
+impl Default for AcpTimeouts {
+    fn default() -> Self {
+        Self {
+            initialize: Duration::from_secs(10),
+            authentication: Duration::from_secs(5),
+            new_session: Duration::from_secs(30),
+            prompt: Duration::from_secs(10 * 60),
+            cancellation_grace: Duration::from_secs(2),
+            shutdown_grace: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Immutable process and session settings for one ACP conversation actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpLaunchConfig {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub query_authentication_status: bool,
+    pub timeouts: AcpTimeouts,
+}
+
+impl AcpLaunchConfig {
+    pub fn new(executable: impl Into<PathBuf>, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            args: Vec::new(),
+            cwd: cwd.into(),
+            query_authentication_status: true,
+            timeouts: AcpTimeouts::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+}
+
+/// Entry point for launching a long-lived ACP conversation actor.
+pub struct AcpConversationSession;
+
+/// A spawned ACP actor that is still completing protocol initialization.
+pub struct AcpSessionLaunch {
+    handle: AcpSessionHandle,
+    ready: async_channel::Receiver<Result<(), AcpError>>,
+}
+
+/// Cloneable control handle for one ACP process and session lifecycle.
+#[derive(Clone)]
+pub struct AcpSessionHandle {
+    commands: async_channel::Sender<Command>,
+    termination: async_channel::Sender<TerminationRequest>,
+}
+
+/// Ordered receiver for one ACP turn. Normal updates are bounded separately
+/// from the terminal control event so cancellation and process reaping cannot
+/// be blocked by a full update queue.
+pub struct AcpTurnEvents {
+    updates: async_channel::Receiver<AcpTurnEvent>,
+    terminal: async_channel::Receiver<AcpTurnEvent>,
+}
+
+impl AcpTurnEvents {
+    pub async fn recv(&self) -> Result<AcpTurnEvent, async_channel::RecvError> {
+        if let Ok(event) = self.updates.try_recv() {
+            return Ok(event);
+        }
+
+        let update = self.updates.recv().fuse();
+        let terminal = self.terminal.recv().fuse();
+        futures::pin_mut!(update);
+        futures::pin_mut!(terminal);
+        futures::select_biased! {
+            event = update => match event {
+                Ok(event) => Ok(event),
+                Err(_) => terminal.await,
+            },
+            event = terminal => event,
+        }
+    }
+}
+
+impl AcpConversationSession {
+    pub fn start(config: AcpLaunchConfig) -> Result<AcpSessionLaunch, AcpError> {
+        let cwd = config
+            .cwd
+            .canonicalize()
+            .map_err(|_| AcpError::invalid_configuration("the ACP working directory is invalid"))?;
+        if !cwd.is_dir() {
+            return Err(AcpError::invalid_configuration(
+                "the ACP working directory is not a directory",
+            ));
+        }
+
+        let transport = ProcessTransport::spawn(
+            &config.executable,
+            &config.args,
+            &cwd,
+            config.timeouts.shutdown_grace,
+        )?;
+        let (commands_tx, commands_rx) = async_channel::bounded(COMMAND_CHANNEL_CAPACITY);
+        let (termination_tx, termination_rx) = async_channel::bounded(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(1);
+        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let supervisor_shared = shared.clone();
+        let supervisor_config = config.clone();
+
+        tokio::spawn(async move {
+            let result = run_actor(
+                transport,
+                supervisor_config,
+                cwd,
+                commands_rx,
+                termination_rx,
+                ready_tx,
+                supervisor_shared.clone(),
+            )
+            .await;
+
+            let (active, termination_ack, deferred_terminal, recorded_error) = {
+                let mut shared = supervisor_shared
+                    .lock()
+                    .expect("ACP session state mutex poisoned");
+                (
+                    shared.active.take(),
+                    shared.termination_ack.take(),
+                    shared.deferred_terminal.take(),
+                    shared.failure.take(),
+                )
+            };
+
+            let actor_error = select_final_actor_error(recorded_error, result.err());
+            if let Some(active) = active {
+                active.updates.close();
+                let event = if actor_error.kind == AcpErrorKind::Closed {
+                    deferred_terminal.unwrap_or_else(|| {
+                        AcpTurnEvent::Failed(AcpTurnFailure {
+                            message: actor_error.message.clone(),
+                        })
+                    })
+                } else {
+                    AcpTurnEvent::Failed(AcpTurnFailure {
+                        message: actor_error.message.clone(),
+                    })
+                };
+                let _ = active.terminal.send(event).await;
+            }
+            if let Some(termination_ack) = termination_ack {
+                let _ = termination_ack
+                    .send(if actor_error.kind == AcpErrorKind::Closed {
+                        Ok(())
+                    } else {
+                        Err(actor_error)
+                    })
+                    .await;
+            }
+        });
+
+        Ok(AcpSessionLaunch {
+            handle: AcpSessionHandle {
+                commands: commands_tx,
+                termination: termination_tx,
+            },
+            ready: ready_rx,
+        })
+    }
+
+    pub async fn launch(config: AcpLaunchConfig) -> Result<AcpSessionHandle, AcpError> {
+        Self::start(config)?.wait().await
+    }
+}
+
+fn select_final_actor_error(
+    recorded_error: Option<AcpError>,
+    result_error: Option<AcpError>,
+) -> AcpError {
+    match result_error {
+        Some(error) if error.kind == AcpErrorKind::Process => error,
+        result_error => recorded_error
+            .or(result_error)
+            .unwrap_or_else(AcpError::closed),
+    }
+}
+
+impl AcpSessionLaunch {
+    pub fn handle(&self) -> AcpSessionHandle {
+        self.handle.clone()
+    }
+
+    pub async fn wait(self) -> Result<AcpSessionHandle, AcpError> {
+        match self.ready.recv().await {
+            Ok(Ok(())) => Ok(self.handle),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(AcpError::connection()),
+        }
+    }
+}
+
+impl AcpSessionHandle {
+    pub async fn prompt(&self, prompt: impl Into<String>) -> Result<AcpTurnEvents, AcpError> {
+        let (updates_tx, updates_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let (terminal_tx, terminal_rx) = async_channel::bounded(1);
+        let (overflow_tx, overflow_rx) = async_channel::bounded(1);
+        let (accepted_tx, accepted_rx) = async_channel::bounded(1);
+        self.commands
+            .send(Command::Prompt {
+                prompt: prompt.into(),
+                updates: updates_tx,
+                terminal: terminal_tx,
+                overflow: overflow_tx,
+                overflow_rx,
+                accepted: accepted_tx,
+            })
+            .await
+            .map_err(|_| AcpError::closed())?;
+        accepted_rx.recv().await.map_err(|_| AcpError::closed())??;
+        Ok(AcpTurnEvents {
+            updates: updates_rx,
+            terminal: terminal_rx,
+        })
+    }
+
+    /// Cancel the active turn and terminate the actor. Calling this while idle
+    /// also terminates the actor and is otherwise a no-op.
+    pub async fn cancel(&self) -> Result<(), AcpError> {
+        self.terminate().await
+    }
+
+    /// Gracefully stop the actor, cancelling an active turn if necessary.
+    pub async fn shutdown(&self) -> Result<(), AcpError> {
+        self.terminate().await
+    }
+
+    async fn terminate(&self) -> Result<(), AcpError> {
+        let (ack_tx, ack_rx) = async_channel::bounded(1);
+        self.termination
+            .send(TerminationRequest { ack: ack_tx })
+            .await
+            .map_err(|_| AcpError::closed())?;
+        ack_rx.recv().await.map_err(|_| AcpError::closed())?
+    }
+}
+
+enum Command {
+    Prompt {
+        prompt: String,
+        updates: async_channel::Sender<AcpTurnEvent>,
+        terminal: async_channel::Sender<AcpTurnEvent>,
+        overflow: async_channel::Sender<()>,
+        overflow_rx: async_channel::Receiver<()>,
+        accepted: async_channel::Sender<Result<(), AcpError>>,
+    },
+}
+
+struct TerminationRequest {
+    ack: async_channel::Sender<Result<(), AcpError>>,
+}
+
+#[derive(Clone)]
+struct ActiveTurn {
+    session_id: String,
+    updates: async_channel::Sender<AcpTurnEvent>,
+    terminal: async_channel::Sender<AcpTurnEvent>,
+    overflow: async_channel::Sender<()>,
+}
+
+#[derive(Default)]
+struct SharedState {
+    active: Option<ActiveTurn>,
+    termination_ack: Option<async_channel::Sender<Result<(), AcpError>>>,
+    deferred_terminal: Option<AcpTurnEvent>,
+    failure: Option<AcpError>,
+}
+
+async fn run_actor(
+    transport: ProcessTransport,
+    config: AcpLaunchConfig,
+    cwd: PathBuf,
+    commands: async_channel::Receiver<Command>,
+    termination: async_channel::Receiver<TerminationRequest>,
+    ready: async_channel::Sender<Result<(), AcpError>>,
+    shared: Arc<Mutex<SharedState>>,
+) -> Result<(), AcpError> {
+    let notification_shared = shared.clone();
+    let builder = agent_client_protocol::Client
+        .builder()
+        .name("warp-acp-client")
+        .on_receive_notification(
+            async move |notification: SessionNotification, _connection| {
+                route_notification(notification, &notification_shared).await;
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |_request: RequestPermissionRequest, responder, _connection| {
+                responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Cancelled,
+                ))
+            },
+            agent_client_protocol::on_receive_request!(),
+        );
+
+    let foreground_shared = shared.clone();
+    let foreground_ready = ready.clone();
+    let connection = builder.connect_with(
+        transport,
+        move |connection: ConnectionTo<Agent>| async move {
+            let result = run_connection(
+                &connection,
+                &config,
+                cwd,
+                commands,
+                termination,
+                foreground_ready.clone(),
+                foreground_shared.clone(),
+            )
+            .await;
+            result.map_err(|error| {
+                foreground_shared
+                    .lock()
+                    .expect("ACP session state mutex poisoned")
+                    .failure = Some(error.clone());
+                agent_client_protocol::Error::new(-32603, error.message.clone())
+            })
+        },
+    );
+
+    match connection.await {
+        Ok(()) => Ok(()),
+        Err(connection_error) => {
+            let error = if matches!(
+                connection_error.code,
+                ErrorCode::Other(code) if code == PROCESS_ERROR_CODE
+            ) {
+                AcpError::process()
+            } else {
+                shared
+                    .lock()
+                    .expect("ACP session state mutex poisoned")
+                    .failure
+                    .clone()
+                    .unwrap_or_else(AcpError::connection)
+            };
+            let _ = ready.send(Err(error.clone())).await;
+            Err(error)
+        }
+    }
+}
+
+async fn run_connection(
+    connection: &ConnectionTo<Agent>,
+    config: &AcpLaunchConfig,
+    cwd: PathBuf,
+    commands: async_channel::Receiver<Command>,
+    termination: async_channel::Receiver<TerminationRequest>,
+    ready: async_channel::Sender<Result<(), AcpError>>,
+    shared: Arc<Mutex<SharedState>>,
+) -> Result<(), AcpError> {
+    let initialize = with_timeout(
+        connection
+            .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(
+                Implementation::new("warp-acp-client", env!("CARGO_PKG_VERSION")),
+            ))
+            .block_task(),
+        config.timeouts.initialize,
+        AcpError::timeout("initialization"),
+        AcpError::initialize(),
+        &termination,
+        &shared,
+    )
+    .await?;
+
+    if initialize.protocol_version != ProtocolVersion::V1 {
+        let error = AcpError::new(
+            AcpErrorKind::Initialize,
+            "the ACP adapter selected an unsupported protocol version",
+        );
+        let _ = ready.send(Err(error.clone())).await;
+        return Err(error);
+    }
+
+    if config.query_authentication_status {
+        check_authentication(
+            connection,
+            config.timeouts.authentication,
+            &termination,
+            &shared,
+        )
+        .await?;
+    }
+
+    let session = with_timeout(
+        connection
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task(),
+        config.timeouts.new_session,
+        AcpError::timeout("session creation"),
+        AcpError::new_session(),
+        &termination,
+        &shared,
+    )
+    .await?;
+    let session_id = session.session_id;
+    let _ = ready.send(Ok(())).await;
+    let controls = ControlReceivers {
+        commands: &commands,
+        termination: &termination,
+    };
+
+    loop {
+        let command = commands.recv().fuse();
+        let termination_request = termination.recv().fuse();
+        futures::pin_mut!(command);
+        futures::pin_mut!(termination_request);
+        futures::select! {
+            command = command => match command.map_err(|_| AcpError::closed())? {
+                Command::Prompt {
+                    prompt,
+                    updates,
+                    terminal,
+                    overflow,
+                    overflow_rx,
+                    accepted,
+                } => {
+                    if shared
+                        .lock()
+                        .expect("ACP session state mutex poisoned")
+                        .active
+                        .is_some()
+                    {
+                        let _ = accepted.send(Err(AcpError::busy())).await;
+                        continue;
+                    }
+
+                    shared
+                        .lock()
+                        .expect("ACP session state mutex poisoned")
+                        .active = Some(ActiveTurn {
+                        session_id: session_id.to_string(),
+                        updates,
+                        terminal,
+                        overflow,
+                    });
+                    let _ = accepted.send(Ok(())).await;
+
+                    match run_prompt(
+                        connection,
+                        session_id.clone(),
+                        prompt,
+                        &controls,
+                        &config.timeouts,
+                        overflow_rx,
+                        &shared,
+                    )
+                    .await?
+                    {
+                        PromptControl::Continue => {}
+                        PromptControl::Terminate => return Ok(()),
+                    }
+                }
+            },
+            request = termination_request => {
+                record_termination(request.map_err(|_| AcpError::closed())?, &shared);
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn check_authentication(
+    connection: &ConnectionTo<Agent>,
+    timeout: Duration,
+    termination: &async_channel::Receiver<TerminationRequest>,
+    shared: &Arc<Mutex<SharedState>>,
+) -> Result<(), AcpError> {
+    let params = Arc::from(serde_json::value::to_raw_value(&json!({})).map_err(|_| {
+        AcpError::authentication("failed to prepare the Codex authentication check")
+    })?);
+    let response = with_timeout(
+        connection
+            .send_request(ClientRequest::ExtMethodRequest(ExtRequest::new(
+                "authentication/status",
+                params,
+            )))
+            .block_task(),
+        timeout,
+        AcpError::timeout("authentication check"),
+        AcpError::authentication("failed to query Codex authentication status"),
+        termination,
+        shared,
+    )
+    .await?;
+    let status = response
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            AcpError::authentication("Codex returned an invalid authentication status")
+        })?;
+
+    match status {
+        "chat-gpt" => Ok(()),
+        "unauthenticated" => Err(AcpError::authentication(
+            "Codex is not authenticated; run `codex login` and try again",
+        )),
+        "api-key" => Err(AcpError::authentication(
+            "Codex is using API-key authentication, which this backend does not allow",
+        )),
+        "gateway" => Err(AcpError::authentication(
+            "Codex is using gateway authentication, which this backend does not allow",
+        )),
+        _ => Err(AcpError::authentication(
+            "Codex returned an unsupported authentication status",
+        )),
+    }
+}
+
+enum PromptControl {
+    Continue,
+    Terminate,
+}
+
+struct ControlReceivers<'a> {
+    commands: &'a async_channel::Receiver<Command>,
+    termination: &'a async_channel::Receiver<TerminationRequest>,
+}
+
+async fn run_prompt(
+    connection: &ConnectionTo<Agent>,
+    session_id: agent_client_protocol::schema::v1::SessionId,
+    prompt: String,
+    controls: &ControlReceivers<'_>,
+    timeouts: &AcpTimeouts,
+    overflow: async_channel::Receiver<()>,
+    shared: &Arc<Mutex<SharedState>>,
+) -> Result<PromptControl, AcpError> {
+    let prompt = connection
+        .send_request(PromptRequest::new(
+            session_id.clone(),
+            vec![ContentBlock::Text(TextContent::new(prompt))],
+        ))
+        .block_task()
+        .fuse();
+    let timer = async_io::Timer::after(timeouts.prompt).fuse();
+    let overflow = overflow.recv().fuse();
+    futures::pin_mut!(prompt);
+    futures::pin_mut!(timer);
+    futures::pin_mut!(overflow);
+
+    loop {
+        let command = controls.commands.recv().fuse();
+        let termination_request = controls.termination.recv().fuse();
+        futures::pin_mut!(command);
+        futures::pin_mut!(termination_request);
+        futures::select! {
+            response = prompt => {
+                let response = response.map_err(|_| AcpError::prompt())?;
+                let finish = normalize_finish(&response);
+                if finish == AcpFinishReason::Cancelled {
+                    defer_terminal(shared, AcpTurnEvent::Finished(finish));
+                    return Ok(PromptControl::Terminate);
+                }
+                send_terminal(shared, AcpTurnEvent::Finished(finish)).await;
+                clear_active(shared);
+                return Ok(PromptControl::Continue);
+            }
+            command = command => {
+                match command {
+                    Ok(Command::Prompt { accepted, .. }) => {
+                        let _ = accepted.send(Err(AcpError::busy())).await;
+                    }
+                    Err(_) => {
+                        let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
+                        return Ok(PromptControl::Terminate);
+                    }
+                }
+            }
+            request = termination_request => {
+                record_termination(request.map_err(|_| AcpError::closed())?, shared);
+                connection
+                    .send_notification(CancelNotification::new(session_id.clone()))
+                    .map_err(|_| AcpError::connection())?;
+                defer_terminal(
+                    shared,
+                    AcpTurnEvent::Finished(AcpFinishReason::Cancelled),
+                );
+                async_io::Timer::after(timeouts.cancellation_grace).await;
+                return Ok(PromptControl::Terminate);
+            }
+            _ = overflow => {
+                let error = AcpError::new(
+                    AcpErrorKind::Protocol,
+                    "the ACP adapter produced updates faster than Warp could process them",
+                );
+                let _ = connection.send_notification(CancelNotification::new(session_id));
+                return Err(error);
+            }
+            _ = timer => {
+                let error = AcpError::timeout("prompt processing");
+                let _ = connection.send_notification(CancelNotification::new(session_id));
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn route_notification(notification: SessionNotification, shared: &Arc<Mutex<SharedState>>) {
+    let route = shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .active
+        .clone();
+    let Some(route) = route else {
+        return;
+    };
+    if route.session_id != notification.session_id.to_string() {
+        return;
+    }
+    if let Some(event) = normalize_update(notification.update)
+        && route.updates.try_send(event).is_err()
+    {
+        let _ = route.overflow.try_send(());
+    }
+}
+
+async fn send_terminal(shared: &Arc<Mutex<SharedState>>, event: AcpTurnEvent) {
+    let route = shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .active
+        .as_ref()
+        .map(|active| (active.updates.clone(), active.terminal.clone()));
+    if let Some((updates, terminal)) = route {
+        updates.close();
+        let _ = terminal.send(event).await;
+    }
+}
+
+fn record_termination(request: TerminationRequest, shared: &Arc<Mutex<SharedState>>) {
+    shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .termination_ack = Some(request.ack);
+}
+
+fn defer_terminal(shared: &Arc<Mutex<SharedState>>, event: AcpTurnEvent) {
+    shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .deferred_terminal = Some(event);
+}
+
+fn clear_active(shared: &Arc<Mutex<SharedState>>) {
+    shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .active = None;
+}
+
+async fn with_timeout<T>(
+    future: impl Future<Output = Result<T, agent_client_protocol::Error>> + Send,
+    timeout: Duration,
+    timeout_error: AcpError,
+    operation_error: AcpError,
+    termination: &async_channel::Receiver<TerminationRequest>,
+    shared: &Arc<Mutex<SharedState>>,
+) -> Result<T, AcpError> {
+    let future = future.fuse();
+    let timer = async_io::Timer::after(timeout).fuse();
+    let termination_request = termination.recv().fuse();
+    futures::pin_mut!(future);
+    futures::pin_mut!(timer);
+    futures::pin_mut!(termination_request);
+    futures::select! {
+        result = future => result.map_err(|_| operation_error),
+        _ = timer => Err(timeout_error),
+        request = termination_request => {
+            record_termination(request.map_err(|_| AcpError::closed())?, shared);
+            Err(AcpError::closed())
+        }
+    }
+}
+
+fn normalize_update(update: SessionUpdate) -> Option<AcpTurnEvent> {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            normalize_content_delta(chunk).map(AcpTurnEvent::TextDelta)
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            normalize_content_delta(chunk).map(AcpTurnEvent::ReasoningDelta)
+        }
+        SessionUpdate::Plan(plan) => Some(AcpTurnEvent::PlanUpdated(AcpPlan {
+            entries: plan
+                .entries
+                .into_iter()
+                .map(|entry| AcpPlanEntry {
+                    content: entry.content,
+                    priority: match entry.priority {
+                        PlanEntryPriority::High => AcpPlanPriority::High,
+                        PlanEntryPriority::Medium => AcpPlanPriority::Medium,
+                        PlanEntryPriority::Low => AcpPlanPriority::Low,
+                        _ => AcpPlanPriority::Unknown,
+                    },
+                    status: match entry.status {
+                        PlanEntryStatus::Pending => AcpPlanStatus::Pending,
+                        PlanEntryStatus::InProgress => AcpPlanStatus::InProgress,
+                        PlanEntryStatus::Completed => AcpPlanStatus::Completed,
+                        _ => AcpPlanStatus::Unknown,
+                    },
+                })
+                .collect(),
+        })),
+        SessionUpdate::ToolCall(tool_call) => Some(AcpTurnEvent::ToolCallUpdated(
+            normalize_tool_call(tool_call),
+        )),
+        SessionUpdate::ToolCallUpdate(update) => Some(AcpTurnEvent::ToolCallUpdated(
+            normalize_tool_call_update(update),
+        )),
+        SessionUpdate::UsageUpdate(usage) => Some(AcpTurnEvent::UsageUpdated(AcpUsage {
+            used_tokens: usage.used,
+            context_window_tokens: usage.size,
+            cost: usage.cost.map(|cost| AcpCost {
+                amount: cost.amount,
+                currency: cost.currency,
+            }),
+        })),
+        SessionUpdate::UserMessageChunk(_)
+        | SessionUpdate::AvailableCommandsUpdate(_)
+        | SessionUpdate::CurrentModeUpdate(_)
+        | SessionUpdate::ConfigOptionUpdate(_)
+        | SessionUpdate::SessionInfoUpdate(_) => None,
+        _ => None,
+    }
+}
+
+fn normalize_content_delta(
+    chunk: agent_client_protocol::schema::v1::ContentChunk,
+) -> Option<AcpContentDelta> {
+    let ContentBlock::Text(text) = chunk.content else {
+        return None;
+    };
+    Some(AcpContentDelta {
+        text: text.text,
+        message_id: chunk.message_id.map(|id| id.to_string()),
+    })
+}
+
+fn normalize_tool_call(tool_call: ToolCall) -> AcpToolCallUpdate {
+    AcpToolCallUpdate {
+        tool_call_id: tool_call.tool_call_id.to_string(),
+        title: Some(tool_call.title),
+        kind: Some(normalize_tool_kind(tool_call.kind)),
+        status: Some(normalize_tool_status(tool_call.status)),
+        content: Some(normalize_tool_content(tool_call.content)),
+        locations: Some(
+            tool_call
+                .locations
+                .into_iter()
+                .map(|location| AcpToolLocation {
+                    path: location.path.to_string_lossy().into_owned(),
+                    line: location.line,
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn normalize_tool_call_update(update: ToolCallUpdate) -> AcpToolCallUpdate {
+    AcpToolCallUpdate {
+        tool_call_id: update.tool_call_id.to_string(),
+        title: update.fields.title,
+        kind: update.fields.kind.map(normalize_tool_kind),
+        status: update.fields.status.map(normalize_tool_status),
+        content: update.fields.content.map(normalize_tool_content),
+        locations: update.fields.locations.map(|locations| {
+            locations
+                .into_iter()
+                .map(|location| AcpToolLocation {
+                    path: location.path.to_string_lossy().into_owned(),
+                    line: location.line,
+                })
+                .collect()
+        }),
+    }
+}
+
+fn normalize_tool_kind(kind: ToolKind) -> AcpToolKind {
+    match kind {
+        ToolKind::Read => AcpToolKind::Read,
+        ToolKind::Edit => AcpToolKind::Edit,
+        ToolKind::Delete => AcpToolKind::Delete,
+        ToolKind::Move => AcpToolKind::Move,
+        ToolKind::Search => AcpToolKind::Search,
+        ToolKind::Execute => AcpToolKind::Execute,
+        ToolKind::Think => AcpToolKind::Think,
+        ToolKind::Fetch => AcpToolKind::Fetch,
+        ToolKind::SwitchMode => AcpToolKind::SwitchMode,
+        ToolKind::Other => AcpToolKind::Other,
+        _ => AcpToolKind::Unknown,
+    }
+}
+
+fn normalize_tool_status(status: ToolCallStatus) -> AcpToolStatus {
+    match status {
+        ToolCallStatus::Pending => AcpToolStatus::Pending,
+        ToolCallStatus::InProgress => AcpToolStatus::InProgress,
+        ToolCallStatus::Completed => AcpToolStatus::Completed,
+        ToolCallStatus::Failed => AcpToolStatus::Failed,
+        _ => AcpToolStatus::Unknown,
+    }
+}
+
+fn normalize_tool_content(content: Vec<ToolCallContent>) -> Vec<AcpToolContent> {
+    content
+        .into_iter()
+        .filter_map(|content| match content {
+            ToolCallContent::Content(content) => match content.content {
+                ContentBlock::Text(text) => Some(AcpToolContent::Text(text.text)),
+                _ => None,
+            },
+            ToolCallContent::Diff(diff) => Some(AcpToolContent::Diff {
+                path: diff.path.to_string_lossy().into_owned(),
+                old_text: diff.old_text,
+                new_text: diff.new_text,
+            }),
+            ToolCallContent::Terminal(terminal) => Some(AcpToolContent::Terminal {
+                terminal_id: terminal.terminal_id.to_string(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn normalize_finish(response: &PromptResponse) -> AcpFinishReason {
+    match response.stop_reason {
+        StopReason::EndTurn => AcpFinishReason::EndTurn,
+        StopReason::MaxTokens => AcpFinishReason::MaxTokens,
+        StopReason::MaxTurnRequests => AcpFinishReason::MaxTurnRequests,
+        StopReason::Refusal => AcpFinishReason::Refusal,
+        StopReason::Cancelled => AcpFinishReason::Cancelled,
+        _ => AcpFinishReason::Unknown,
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

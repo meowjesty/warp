@@ -76,6 +76,10 @@ fn recovery_action(
 pub struct ResponseStreamId(String);
 
 impl ResponseStreamId {
+    pub(crate) fn new() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+
     pub fn for_shared_session(init_event: &response_event::StreamInit) -> Self {
         // Make the stream ID unique per viewing by appending a local UUID
         // This prevents collisions when replaying the same conversation multiple times
@@ -191,7 +195,7 @@ impl ResponseStream {
         let request_id = Uuid::new_v4();
         Self::spawn_request(request_id, params.clone(), cancellation_rx, ctx);
         Self {
-            id: ResponseStreamId(Uuid::new_v4().to_string()),
+            id: ResponseStreamId::new(),
             params,
             start_time,
             time_to_latest_event: TimeDelta::seconds(0),

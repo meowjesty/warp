@@ -1,3 +1,10 @@
+mod event;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+pub(crate) mod local_acp;
+
+pub(crate) use event::{
+    AgentBackendContentSnapshot, AgentBackendEvent, AgentBackendFinishReason, AgentBackendUsage,
+};
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use crate::auth::AuthStateProvider;

@@ -44,19 +44,29 @@ use crate::ai::AIRequestUsageModel;
 use crate::ai::agent::api::{self, ServerConversationToken};
 use crate::ai::agent::conversation::{AIConversation, AIConversationId, ConversationStatus};
 use crate::ai::agent::task::TaskId;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::agent::util::parse_markdown_into_text_and_code_sections;
 use crate::ai::agent::{
     AIAgentActionResult, AIAgentActionResultType, AIAgentAttachment, AIAgentContext,
-    AIAgentExchangeId, AIAgentInput, AIAgentOutputStatus, AIIdentifiers, CancellationOutcome,
-    CancellationReason, DocumentContentAttachmentSource, EntrypointType, FileContext,
-    FinishedAIAgentOutput, PassiveSuggestionResultType, PassiveSuggestionTrigger,
-    PassiveSuggestionTriggerType, RenderableAIError, RequestCost, RequestMetadata, RunningCommand,
-    StaticQueryType, TransientNetworkErrorKind, UserQueryMode, extract_user_query_mode,
+    AIAgentExchangeId, AIAgentInput, AIAgentOutputMessage, AIAgentOutputStatus, AIAgentText,
+    AIIdentifiers, CancellationOutcome, CancellationReason, DocumentContentAttachmentSource,
+    EntrypointType, FileContext, FinishedAIAgentOutput, MessageId, PassiveSuggestionResultType,
+    PassiveSuggestionTrigger, PassiveSuggestionTriggerType, RenderableAIError, RequestCost,
+    RequestMetadata, RunningCommand, StaticQueryType, TransientNetworkErrorKind, UserQueryMode,
+    extract_user_query_mode,
 };
 use crate::ai::agent_events::AgentMessageEventMetadata;
 #[cfg(not(target_family = "wasm"))]
 use crate::ai::agent_sdk::ClaudeHarness;
 use crate::ai::ambient_agents::AmbientAgentTaskId;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::backend::local_acp::{
+    AcpSessionManager, AcpSessionRegistry, LocalAcpResponseStream, LocalAcpResponseStreamEvent,
+    ensure_local_acp_execution_approved,
+};
 use crate::ai::backend::{AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel};
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::backend::{AgentBackendEvent, AgentBackendFinishReason};
 use crate::ai::document::ai_document_model::{
     AIDocumentId, AIDocumentModel, AIDocumentUserEditStatus,
 };
@@ -323,6 +333,8 @@ pub struct BlocklistAIController {
     terminal_model: Arc<FairMutex<TerminalModel>>,
 
     in_flight_response_streams: PendingResponseStreams,
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    local_acp_sessions: AcpSessionRegistry,
 
     /// The ID of the terminal surface this controller is associated with.
     terminal_surface_id: EntityId,
@@ -622,6 +634,13 @@ impl BlocklistAIController {
             | OrchestrationEventStreamerEvent::ChildStatusChanged { .. }
             | OrchestrationEventStreamerEvent::WatchedRunStatusChanged { .. } => {}
         });
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        let local_acp_sessions = {
+            if !ctx.has_singleton_model::<AcpSessionManager>() {
+                ctx.add_singleton_model(AcpSessionManager::new);
+            }
+            AcpSessionManager::as_ref(ctx).sessions()
+        };
         Self {
             input_model,
             context_model,
@@ -629,6 +648,8 @@ impl BlocklistAIController {
             active_session,
             terminal_model,
             in_flight_response_streams: PendingResponseStreams::new(),
+            #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+            local_acp_sessions,
             terminal_surface_id,
             should_refresh_available_llms_on_stream_finish: false,
             shared_session_state: shared_session::SharedSessionState::default(),
@@ -2370,16 +2391,21 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
-        // The current response stream is Warp-hosted. Retain local selection
-        // without falling through to login until Phase 2 installs ACP dispatch.
         match AgentBackendSelectionModel::selected_or_default(ctx) {
             AgentBackend::LocalAcp => {
                 if !AISettings::as_ref(ctx).is_local_agent_enabled(ctx) {
                     return Err(anyhow!("The local Agent backend is disabled"));
                 }
-                return Err(anyhow!(
-                    "The local ACP backend transport is not available in this build phase"
-                ));
+                #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+                {
+                    return self.send_local_acp_request_input(request_input, is_queued_prompt, ctx);
+                }
+                #[cfg(not(all(not(target_family = "wasm"), feature = "local_fs")))]
+                {
+                    return Err(anyhow!(
+                        "Local ACP processes are unsupported on this platform"
+                    ));
+                }
             }
             AgentBackend::WarpHosted => {
                 if AgentBackend::WarpHosted.availability(ctx)
@@ -2643,6 +2669,138 @@ impl BlocklistAIController {
         Ok((conversation_data.id, response_stream_id))
     }
 
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn send_local_acp_request_input(
+        &mut self,
+        request_input: RequestInput,
+        is_queued_prompt: bool,
+        ctx: &mut ModelContext<Self>,
+    ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
+        ensure_local_acp_execution_approved()?;
+        let conversation_id = request_input.conversation_id;
+        let prompt = request_input
+            .all_inputs()
+            .filter_map(AIAgentInput::user_query)
+            .filter(|query| !query.trim().is_empty())
+            .join("\n\n");
+        if prompt.is_empty() {
+            return Err(anyhow!(
+                "The local ACP backend currently supports explicit user queries only"
+            ));
+        }
+
+        let history_model = BlocklistAIHistoryModel::handle(ctx);
+        if history_model
+            .as_ref(ctx)
+            .conversation(&conversation_id)
+            .is_none()
+        {
+            return Err(anyhow!(
+                "Tried to send a local ACP request for a non-existent conversation"
+            ));
+        }
+        if self
+            .in_flight_response_streams
+            .has_active_stream_for_conversation(conversation_id, ctx)
+        {
+            return Err(anyhow!(
+                "Not sending local ACP input because there is an in-flight request"
+            ));
+        }
+
+        if let Some(handle) = self.pending_auto_resume_handles.remove(&conversation_id) {
+            handle.abort();
+        }
+
+        let working_directory = request_input
+            .working_directory
+            .as_ref()
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(std::env::current_dir)?;
+        let model_id = request_input.model_id.clone();
+        let response_stream_id = ResponseStreamId::new();
+
+        history_model.update(ctx, |history_model, ctx| {
+            history_model.update_conversation_for_new_request_input(
+                request_input,
+                response_stream_id.clone(),
+                self.terminal_surface_id,
+                ctx,
+            )?;
+            history_model.initialize_local_output_for_response_stream(
+                &response_stream_id,
+                conversation_id,
+                self.terminal_surface_id,
+                ctx,
+            );
+            history_model.update_conversation_status(
+                self.terminal_surface_id,
+                conversation_id,
+                ConversationStatus::InProgress,
+                ctx,
+            );
+            Ok::<(), super::history_model::UpdateHistoryError>(())
+        })?;
+
+        let local_stream = ctx.add_model(|ctx| {
+            LocalAcpResponseStream::new(
+                response_stream_id.clone(),
+                conversation_id,
+                prompt,
+                working_directory,
+                self.local_acp_sessions.clone(),
+                ctx,
+            )
+        });
+        let local_stream_clone = local_stream.clone();
+        ctx.subscribe_to_model(&local_stream, move |me, _, event, ctx| {
+            me.handle_local_acp_response_stream_event(event, &local_stream_clone, ctx);
+        });
+        self.in_flight_response_streams.register_new_local_stream(
+            response_stream_id.clone(),
+            conversation_id,
+            local_stream,
+            CancellationReason::FollowUpSubmitted {
+                is_for_same_conversation: true,
+            },
+            ctx,
+        );
+
+        if !is_queued_prompt {
+            let pending_document_id = self.context_model.as_ref(ctx).pending_document_id();
+            self.context_model.update(ctx, |context_model, ctx| {
+                context_model.reset_context_to_default(ctx);
+            });
+            if let Some(document_id) = pending_document_id {
+                AIDocumentModel::handle(ctx).update(ctx, |model, ctx| {
+                    model.set_user_edit_status(
+                        &document_id,
+                        AIDocumentUserEditStatus::UpToDate,
+                        ctx,
+                    );
+                });
+            }
+        }
+
+        ctx.emit(BlocklistAIControllerEvent::SentRequest {
+            contains_user_query: true,
+            is_queued_prompt,
+            model_id,
+            stream_id: response_stream_id.clone(),
+        });
+        history_model.update(ctx, |history_model, ctx| {
+            history_model.mark_active_conversation_id(
+                conversation_id,
+                self.terminal_surface_id,
+                ctx,
+            );
+        });
+        ctx.dispatch_global_action("workspace:save_app", ());
+
+        Ok((conversation_id, response_stream_id))
+    }
+
     /// Cancels a pending AI request response stream, given the exchange ID, if it exists.
     /// Returns true if a pending stream was found and canceled, false otherwise.
     pub fn try_cancel_pending_response_stream(
@@ -2862,6 +3020,231 @@ impl BlocklistAIController {
     ) -> bool {
         self.in_flight_response_streams
             .try_cancel_stream(response_stream_id, reason, ctx)
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn handle_local_acp_response_stream_event(
+        &mut self,
+        event: &LocalAcpResponseStreamEvent,
+        response_stream: &ModelHandle<LocalAcpResponseStream>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let stream_id = response_stream.as_ref(ctx).id().clone();
+        let conversation_id = match event {
+            LocalAcpResponseStreamEvent::Cancelled {
+                conversation_id, ..
+            } => *conversation_id,
+            LocalAcpResponseStreamEvent::Backend(_) => {
+                let Some(conversation_id) = BlocklistAIHistoryModel::as_ref(ctx)
+                    .conversation_for_response_stream(&stream_id)
+                else {
+                    log::warn!("Could not find conversation for local ACP response stream");
+                    return;
+                };
+                conversation_id
+            }
+        };
+
+        match event {
+            LocalAcpResponseStreamEvent::Backend(event) => match event {
+                AgentBackendEvent::TextUpdated(snapshot)
+                | AgentBackendEvent::PlanUpdated(snapshot)
+                | AgentBackendEvent::ToolCallUpdated(snapshot) => {
+                    let message = AIAgentOutputMessage::text(
+                        MessageId::new(snapshot.message_id.clone()),
+                        AIAgentText {
+                            sections: parse_markdown_into_text_and_code_sections(
+                                &snapshot.markdown,
+                            ),
+                        },
+                    );
+                    BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                        history.upsert_output_message_for_response_stream(
+                            &stream_id,
+                            conversation_id,
+                            self.terminal_surface_id,
+                            message,
+                            ctx,
+                        );
+                    });
+                }
+                AgentBackendEvent::ReasoningUpdated(snapshot) => {
+                    let message = AIAgentOutputMessage::reasoning(
+                        MessageId::new(snapshot.message_id.clone()),
+                        AIAgentText {
+                            sections: parse_markdown_into_text_and_code_sections(
+                                &snapshot.markdown,
+                            ),
+                        },
+                        None,
+                    );
+                    BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                        history.upsert_output_message_for_response_stream(
+                            &stream_id,
+                            conversation_id,
+                            self.terminal_surface_id,
+                            message,
+                            ctx,
+                        );
+                    });
+                }
+                AgentBackendEvent::UsageUpdated(usage) => {
+                    BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                        history.update_local_backend_usage(
+                            conversation_id,
+                            usage.used_tokens,
+                            usage.context_window_tokens,
+                            usage.cost_in_cents,
+                            ctx,
+                        );
+                    });
+                }
+                AgentBackendEvent::Finished(reason) => {
+                    match reason {
+                        AgentBackendFinishReason::EndTurn => {
+                            BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                                history.mark_response_stream_completed_successfully(
+                                    &stream_id,
+                                    conversation_id,
+                                    self.terminal_surface_id,
+                                    ctx,
+                                );
+                            });
+                        }
+                        AgentBackendFinishReason::Cancelled => {
+                            self.mark_local_acp_response_cancelled(
+                                &stream_id,
+                                conversation_id,
+                                CancellationReason::ManuallyCancelled,
+                                ctx,
+                            );
+                        }
+                        AgentBackendFinishReason::MaxTokens => {
+                            self.mark_local_acp_response_failed(
+                                &stream_id,
+                                conversation_id,
+                                "The local Agent reached its token limit",
+                                ctx,
+                            );
+                        }
+                        AgentBackendFinishReason::MaxTurnRequests => {
+                            self.mark_local_acp_response_failed(
+                                &stream_id,
+                                conversation_id,
+                                "The local Agent reached its turn request limit",
+                                ctx,
+                            );
+                        }
+                        AgentBackendFinishReason::Refusal => {
+                            self.mark_local_acp_response_failed(
+                                &stream_id,
+                                conversation_id,
+                                "The local Agent refused the request",
+                                ctx,
+                            );
+                        }
+                        AgentBackendFinishReason::Unknown => {
+                            self.mark_local_acp_response_failed(
+                                &stream_id,
+                                conversation_id,
+                                "The local Agent finished for an unknown reason",
+                                ctx,
+                            );
+                        }
+                    }
+                    self.finish_local_acp_response_stream(
+                        &stream_id,
+                        conversation_id,
+                        response_stream,
+                        ctx,
+                    );
+                }
+                AgentBackendEvent::Failed { message } => {
+                    self.mark_local_acp_response_failed(&stream_id, conversation_id, message, ctx);
+                    self.finish_local_acp_response_stream(
+                        &stream_id,
+                        conversation_id,
+                        response_stream,
+                        ctx,
+                    );
+                }
+            },
+            LocalAcpResponseStreamEvent::Cancelled { reason, .. } => {
+                self.mark_local_acp_response_cancelled(&stream_id, conversation_id, *reason, ctx);
+                self.finish_local_acp_response_stream(
+                    &stream_id,
+                    conversation_id,
+                    response_stream,
+                    ctx,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn mark_local_acp_response_cancelled(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        conversation_id: AIConversationId,
+        reason: CancellationReason,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.mark_response_stream_cancelled(
+                stream_id,
+                conversation_id,
+                self.terminal_surface_id,
+                reason,
+                ctx,
+            );
+        });
+        if matches!(
+            reason.conversation_outcome(),
+            CancellationOutcome::Cancelled
+        ) {
+            self.set_input_mode_for_cancellation(ctx);
+        }
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn mark_local_acp_response_failed(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        conversation_id: AIConversationId,
+        message: &str,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.mark_response_stream_completed_with_error(
+                RenderableAIError::other(message, true),
+                false,
+                stream_id,
+                conversation_id,
+                self.terminal_surface_id,
+                ctx,
+            );
+        });
+    }
+
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    fn finish_local_acp_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        conversation_id: AIConversationId,
+        response_stream: &ModelHandle<LocalAcpResponseStream>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        self.in_flight_response_streams.cleanup_stream(stream_id);
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, _| {
+            if let Some(conversation) = history.conversation_mut(&conversation_id) {
+                conversation.cleanup_completed_response_stream(stream_id);
+            }
+        });
+        ctx.unsubscribe_from_model(response_stream);
+        ctx.emit(BlocklistAIControllerEvent::FinishedReceivingOutput {
+            stream_id: stream_id.clone(),
+            conversation_id,
+        });
     }
 
     fn handle_response_stream_event(

@@ -2107,6 +2107,8 @@ pub(crate) fn initialize_app(
             BlocklistAIHistoryModel::new(ai_queries, nld_prompts, conversations)
         });
     }
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    ctx.add_singleton_model(ai::backend::local_acp::AcpSessionManager::new);
     // Per-conversation queued prompts. Registered after the history model
     // since it subscribes to history events for cleanup.
     ctx.add_singleton_model(ai::blocklist::QueuedQueryModel::new);

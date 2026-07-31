@@ -1,9 +1,13 @@
-//! Compatibility probe for local Agent Client Protocol agents.
+//! UI-independent runtime and compatibility probe for local Agent Client
+//! Protocol agents.
 //!
-//! This crate intentionally contains no Warp UI or conversation-model code. It
-//! establishes whether the official Rust ACP SDK can initialize an agent over
-//! stdio, create a session, stream updates, answer permission requests, cancel a
-//! turn, and tear down the subprocess reliably.
+//! The production runtime owns a long-lived subprocess and ACP session while
+//! the probe APIs remain available for compatibility diagnostics.
+
+mod error;
+mod event;
+mod process;
+mod session;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,8 +23,18 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
 use anyhow::{Context, Result, anyhow};
+pub use error::{AcpError, AcpErrorKind};
+pub use event::{
+    AcpContentDelta, AcpCost, AcpFinishReason, AcpPlan, AcpPlanEntry, AcpPlanPriority,
+    AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus,
+    AcpTurnEvent, AcpTurnFailure, AcpUsage,
+};
 use serde::Serialize;
 use serde_json::json;
+pub use session::{
+    AcpConversationSession, AcpLaunchConfig, AcpSessionHandle, AcpSessionLaunch, AcpTimeouts,
+    AcpTurnEvents,
+};
 
 /// How the compatibility probe answers an ACP permission request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

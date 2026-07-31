@@ -1,0 +1,155 @@
+use super::*;
+
+#[test]
+fn stale_session_generation_cannot_remove_a_replacement() {
+    assert!(generation_is_current(Some(7), 7));
+    assert!(!generation_is_current(Some(8), 7));
+    assert!(!generation_is_current(None, 7));
+}
+
+#[test]
+fn local_acp_execution_requires_explicit_development_opt_in() {
+    assert!(require_local_acp_dev_opt_in(Some("1")).is_ok());
+    assert!(require_local_acp_dev_opt_in(None).is_err());
+    assert!(require_local_acp_dev_opt_in(Some("true")).is_err());
+}
+
+#[test]
+fn launch_config_uses_installed_codex_acp_by_default() {
+    let cwd = PathBuf::from("/tmp");
+    let config = launch_config_from_overrides(cwd.clone(), None, None).unwrap();
+
+    assert_eq!(config.executable, PathBuf::from("codex-acp"));
+    assert!(config.args.is_empty());
+    assert_eq!(config.cwd, cwd);
+    assert!(config.query_authentication_status);
+}
+
+#[test]
+fn launch_config_parses_command_and_json_argument_overrides() {
+    let config = launch_config_from_overrides(
+        PathBuf::from("/tmp"),
+        Some("custom-acp"),
+        Some(r#"["--mode","test"]"#),
+    )
+    .unwrap();
+
+    assert_eq!(config.executable, PathBuf::from("custom-acp"));
+    assert_eq!(config.args, vec!["--mode".to_string(), "test".to_string()]);
+}
+
+#[test]
+fn launch_config_rejects_non_string_json_arguments() {
+    let error = launch_config_from_overrides(PathBuf::from("/tmp"), None, Some(r#"["valid", 42]"#))
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("WARP_ACP_ARGS_JSON must be a JSON array of strings")
+    );
+}
+
+#[test]
+fn finish_reason_conversion_is_exhaustive() {
+    let cases = [
+        (AcpFinishReason::EndTurn, AgentBackendFinishReason::EndTurn),
+        (
+            AcpFinishReason::MaxTokens,
+            AgentBackendFinishReason::MaxTokens,
+        ),
+        (
+            AcpFinishReason::MaxTurnRequests,
+            AgentBackendFinishReason::MaxTurnRequests,
+        ),
+        (AcpFinishReason::Refusal, AgentBackendFinishReason::Refusal),
+        (
+            AcpFinishReason::Cancelled,
+            AgentBackendFinishReason::Cancelled,
+        ),
+        (AcpFinishReason::Unknown, AgentBackendFinishReason::Unknown),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(normalize_finish_reason(input), expected);
+    }
+}
+
+#[test]
+fn plan_markdown_is_deterministic() {
+    let plan = AcpPlan {
+        entries: vec![
+            acp_client::AcpPlanEntry {
+                content: "Inspect code".to_string(),
+                priority: AcpPlanPriority::High,
+                status: AcpPlanStatus::Completed,
+            },
+            acp_client::AcpPlanEntry {
+                content: "Implement change".to_string(),
+                priority: AcpPlanPriority::Medium,
+                status: AcpPlanStatus::InProgress,
+            },
+        ],
+    };
+
+    assert_eq!(
+        format_plan(&plan),
+        "### Plan\n- [x] Inspect code (completed, high priority)\n- [ ] Implement change (in progress, medium priority)"
+    );
+}
+
+#[test]
+fn interleaved_tool_activity_starts_a_new_text_snapshot() {
+    let mut stream = LocalAcpResponseStream {
+        id: ResponseStreamId::new_for_test(),
+        sessions: AcpSessionRegistry::default(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        cancellation: None,
+        cancellation_waiting_for_session: false,
+        terminal_event_emitted: false,
+        next_content_ordinal: 0,
+        active_content: None,
+        content_by_message_id: HashMap::new(),
+        tool_calls: HashMap::new(),
+    };
+
+    let before = stream.append_content(ContentChannel::Text, None, "before".to_string());
+    stream.break_content_sequence();
+    let after = stream.append_content(ContentChannel::Text, None, "after".to_string());
+
+    assert_ne!(before.message_id, after.message_id);
+    assert_eq!(before.markdown, "before");
+    assert_eq!(after.markdown, "after");
+}
+
+#[test]
+fn partial_tool_updates_preserve_previous_snapshot_fields() {
+    let mut snapshot = ToolCallSnapshot::default();
+    apply_tool_call_update(
+        &mut snapshot,
+        AcpToolCallUpdate {
+            tool_call_id: "tool-1".to_string(),
+            title: Some("Run checks".to_string()),
+            kind: Some(AcpToolKind::Execute),
+            status: Some(AcpToolStatus::InProgress),
+            content: None,
+            locations: None,
+        },
+    );
+    apply_tool_call_update(
+        &mut snapshot,
+        AcpToolCallUpdate {
+            tool_call_id: "tool-1".to_string(),
+            title: None,
+            kind: None,
+            status: Some(AcpToolStatus::Completed),
+            content: Some(vec![AcpToolContent::Text("All checks passed".to_string())]),
+            locations: None,
+        },
+    );
+
+    assert_eq!(
+        format_tool_call(&snapshot),
+        "### Run checks\n\n**Tool:** execute  \n**Status:** completed\n\nAll checks passed"
+    );
+}

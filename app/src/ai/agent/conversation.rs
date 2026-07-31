@@ -2103,6 +2103,103 @@ impl AIConversation {
         Err(UpdateConversationError::ExchangeNotFound)
     }
 
+    pub fn initialize_local_output_for_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        terminal_surface_id: EntityId,
+        ctx: &mut ModelContext<BlocklistAIHistoryModel>,
+    ) -> Result<(), UpdateConversationError> {
+        let Some(new_exchanges) = self.added_exchanges_by_response.get(stream_id).cloned() else {
+            return Err(UpdateConversationError::NoPendingRequest);
+        };
+
+        for new_exchange_info in new_exchanges.iter() {
+            self.get_exchange_to_update(new_exchange_info.exchange_id)?
+                .init_local_output()?;
+            ctx.emit(BlocklistAIHistoryEvent::UpdatedStreamingExchange {
+                exchange_id: new_exchange_info.exchange_id,
+                terminal_surface_id,
+                conversation_id: self.id,
+                is_hidden: self
+                    .hidden_exchanges
+                    .contains(&new_exchange_info.exchange_id),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn upsert_output_message_for_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        message: AIAgentOutputMessage,
+        terminal_surface_id: EntityId,
+        ctx: &mut ModelContext<BlocklistAIHistoryModel>,
+    ) -> Result<(), UpdateConversationError> {
+        let exchange_id = self
+            .added_exchanges_by_response
+            .get(stream_id)
+            .ok_or(UpdateConversationError::NoPendingRequest)?
+            .last()
+            .exchange_id;
+        let exchange = self.get_exchange_to_update(exchange_id)?;
+        exchange.init_local_output()?;
+        let output = exchange
+            .output_status
+            .output()
+            .ok_or(UpdateConversationError::OutputAlreadyFinished)?;
+        let mut output = output.get_mut();
+        if let Some(existing) = output
+            .messages
+            .iter_mut()
+            .find(|existing| existing.id == message.id)
+        {
+            *existing = message;
+        } else {
+            output.messages.push(message);
+        }
+        drop(output);
+
+        ctx.emit(BlocklistAIHistoryEvent::UpdatedStreamingExchange {
+            exchange_id,
+            terminal_surface_id,
+            conversation_id: self.id,
+            is_hidden: self.is_exchange_hidden(exchange_id),
+        });
+        Ok(())
+    }
+
+    pub fn update_local_backend_usage(
+        &mut self,
+        used_tokens: u64,
+        context_window_tokens: u64,
+        cost_in_cents: Option<f32>,
+    ) {
+        const LOCAL_ACP_MODEL_LABEL: &str = "Local ACP";
+
+        self.conversation_usage_metadata.context_window_usage = if context_window_tokens == 0 {
+            0.0
+        } else {
+            (used_tokens as f64 / context_window_tokens as f64).clamp(0.0, 1.0) as f32
+        };
+
+        // Stable ACP reports current context occupancy, not per-turn input or
+        // output token counts. Preserve an optional provider-reported cost but
+        // do not fabricate token accounting from `used_tokens`.
+        if let Some(cost_in_cents) = cost_in_cents {
+            self.total_token_usage_by_model.insert(
+                LOCAL_ACP_MODEL_LABEL.to_string(),
+                TokenUsage {
+                    model_id: LOCAL_ACP_MODEL_LABEL.to_string(),
+                    total_input: 0,
+                    output: 0,
+                    input_cache_read: 0,
+                    input_cache_write: 0,
+                    cost_in_cents,
+                },
+            );
+        }
+    }
+
     pub fn initialize_output_for_response_stream(
         &mut self,
         stream_id: &ResponseStreamId,
@@ -4515,17 +4612,30 @@ impl AIAgentExchange {
         &mut self,
         server_output_id: ServerOutputId,
     ) -> Result<(), UpdateTaskError> {
+        self.init_output_with_server_id(Some(server_output_id))
+    }
+
+    fn init_local_output(&mut self) -> Result<(), UpdateTaskError> {
+        self.init_output_with_server_id(None)
+    }
+
+    fn init_output_with_server_id(
+        &mut self,
+        server_output_id: Option<ServerOutputId>,
+    ) -> Result<(), UpdateTaskError> {
         match &mut self.output_status {
             AIAgentOutputStatus::Streaming { output } => {
                 if let Some(shared_output) = output {
-                    // We expect to initialize output that has already been initialized if we retry
-                    // after receiving a StreamInit event but before receiving any ClientActions.
-                    shared_output.get_mut().server_output_id = Some(server_output_id);
+                    if server_output_id.is_some() {
+                        // We expect hosted output to be reinitialized if a retry receives another
+                        // StreamInit before any client actions arrive.
+                        shared_output.get_mut().server_output_id = server_output_id;
+                    }
                 } else {
                     *output = Some(Shared::new(AIAgentOutput {
                         messages: vec![],
                         citations: vec![],
-                        server_output_id: Some(server_output_id),
+                        server_output_id,
                         api_metadata_bytes: None,
                         suggestions: None,
                         telemetry_events: vec![],

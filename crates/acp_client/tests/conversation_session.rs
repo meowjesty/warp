@@ -1,0 +1,396 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use acp_client::{
+    AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPlanPriority,
+    AcpPlanStatus, AcpTimeouts, AcpToolKind, AcpToolStatus, AcpTurnEvent, AcpTurnEvents,
+};
+use command::blocking::Command;
+use serde_json::Value;
+
+fn fixture_config(extra_args: &[String]) -> AcpLaunchConfig {
+    let cwd = std::env::current_dir().expect("test working directory should exist");
+    let mut args = vec!["--behavior".to_owned(), "normal".to_owned()];
+    args.extend_from_slice(extra_args);
+    AcpLaunchConfig {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_acp-echo-fixture")),
+        args,
+        cwd,
+        query_authentication_status: true,
+        timeouts: AcpTimeouts {
+            initialize: Duration::from_secs(3),
+            authentication: Duration::from_secs(3),
+            new_session: Duration::from_secs(3),
+            prompt: Duration::from_secs(3),
+            cancellation_grace: Duration::from_millis(250),
+            shutdown_grace: Duration::from_millis(250),
+        },
+    }
+}
+
+async fn collect_turn(receiver: AcpTurnEvents) -> Vec<AcpTurnEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .expect("turn event should arrive before timeout")
+            .expect("turn event channel should remain open through its terminal event");
+        let terminal = matches!(event, AcpTurnEvent::Finished(_) | AcpTurnEvent::Failed(_));
+        events.push(event);
+        if terminal {
+            return events;
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_prompts_reuse_the_same_child_and_session() {
+    let temp_dir = tempfile::tempdir().expect("create fixture PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let session = AcpConversationSession::launch(fixture_config(&args))
+        .await
+        .expect("launch fixture actor");
+    let pid_before = read_pid(&pid_file);
+
+    let first = collect_turn(
+        session
+            .prompt("first turn")
+            .await
+            .expect("send first prompt"),
+    )
+    .await;
+    let second = collect_turn(
+        session
+            .prompt("second turn")
+            .await
+            .expect("send second prompt"),
+    )
+    .await;
+
+    assert_eq!(
+        first.last(),
+        Some(&AcpTurnEvent::Finished(AcpFinishReason::EndTurn))
+    );
+    assert_eq!(
+        second.last(),
+        Some(&AcpTurnEvent::Finished(AcpFinishReason::EndTurn))
+    );
+    assert_eq!(read_pid(&pid_file), pid_before);
+
+    session.shutdown().await.expect("shut down fixture actor");
+    assert_process_reaped(pid_before).await;
+}
+
+#[tokio::test]
+async fn normalizes_reasoning_text_plan_tool_usage_and_finish() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+    let events = collect_turn(
+        session
+            .prompt("normalize this turn")
+            .await
+            .expect("send normalization prompt"),
+    )
+    .await;
+
+    assert_eq!(
+        events.iter().map(event_kind).collect::<Vec<_>>(),
+        vec![
+            "reasoning",
+            "plan",
+            "tool",
+            "tool",
+            "usage",
+            "text",
+            "finished",
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::ReasoningDelta(delta) if delta.text == "fixture thought"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::TextDelta(delta) if delta.text == "echo: normalize this turn"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::PlanUpdated(plan)
+            if plan.entries.len() == 2
+                && plan.entries[0].priority == AcpPlanPriority::High
+                && plan.entries[0].status == AcpPlanStatus::Completed
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::ToolCallUpdated(update)
+            if update.tool_call_id == "fixture-normalize-tool"
+                && update.kind == Some(AcpToolKind::Execute)
+                && update.status == Some(AcpToolStatus::InProgress)
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::ToolCallUpdated(update)
+            if update.tool_call_id == "fixture-normalize-tool"
+                && update.status == Some(AcpToolStatus::Completed)
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AcpTurnEvent::UsageUpdated(usage)
+            if usage.used_tokens == 128
+                && usage.context_window_tokens == 4096
+                && usage.cost.as_ref().is_some_and(|cost| cost.currency == "USD")
+    )));
+    assert_eq!(
+        events.last(),
+        Some(&AcpTurnEvent::Finished(AcpFinishReason::EndTurn))
+    );
+
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_interrupts_each_handshake_stage_and_reaps_the_child() {
+    for behavior in [
+        "hang-on-initialize",
+        "hang-on-authentication",
+        "hang-on-new-session",
+    ] {
+        let temp_dir = tempfile::tempdir().expect("create fixture PID directory");
+        let pid_file = temp_dir.path().join("fixture.pid");
+        let args = vec![
+            "--pid-file".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ];
+        let mut config = fixture_config(&args);
+        config.args[1] = behavior.to_owned();
+        let launch = AcpConversationSession::start(config).expect("spawn fixture actor");
+        let session = launch.handle();
+        let pid = wait_for_pid(&pid_file).await;
+
+        tokio::time::timeout(Duration::from_secs(3), session.cancel())
+            .await
+            .expect("handshake cancellation should be bounded")
+            .expect("cancel fixture actor during handshake");
+        let result = tokio::time::timeout(Duration::from_secs(3), launch.wait())
+            .await
+            .expect("launch result should resolve after cancellation");
+        let error = match result {
+            Ok(_) => panic!("cancelled launch should not become ready"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.kind, AcpErrorKind::Closed);
+        assert_process_reaped(pid).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_sends_session_cancel_and_reaps_the_child() {
+    let temp_dir = tempfile::tempdir().expect("create fixture PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let session = AcpConversationSession::launch(fixture_config(&args))
+        .await
+        .expect("launch fixture actor");
+    let pid = read_pid(&pid_file);
+    let events = session
+        .prompt("cancel this turn")
+        .await
+        .expect("send cancellable prompt");
+
+    tokio::time::timeout(Duration::from_secs(3), session.cancel())
+        .await
+        .expect("cancellation should be bounded")
+        .expect("cancel fixture actor");
+    let events = collect_turn(events).await;
+
+    assert_eq!(
+        events.last(),
+        Some(&AcpTurnEvent::Finished(AcpFinishReason::Cancelled))
+    );
+    assert_process_reaped(pid).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_reaps_child_when_update_queue_is_full() {
+    let temp_dir = tempfile::tempdir().expect("create fixture PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let session = AcpConversationSession::launch(fixture_config(&args))
+        .await
+        .expect("launch fixture actor");
+    let pid = read_pid(&pid_file);
+    let events = session
+        .prompt("fill event queue")
+        .await
+        .expect("start queue-filling prompt");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    tokio::time::timeout(Duration::from_secs(3), session.cancel())
+        .await
+        .expect("cancellation should not depend on update consumption")
+        .expect("cancel fixture actor");
+    let events = collect_turn(events).await;
+
+    assert_eq!(events.len(), 65);
+    assert!(matches!(
+        &events[0],
+        AcpTurnEvent::ReasoningDelta(delta) if delta.text == "fixture thought"
+    ));
+    for index in 0..63 {
+        assert!(matches!(
+            &events[index + 1],
+            AcpTurnEvent::TextDelta(delta)
+                if delta.text == format!("queued update {index}")
+        ));
+    }
+    assert_eq!(
+        events.last(),
+        Some(&AcpTurnEvent::Finished(AcpFinishReason::Cancelled))
+    );
+    assert_process_reaped(pid).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn update_queue_overflow_fails_only_after_child_reaping() {
+    let temp_dir = tempfile::tempdir().expect("create fixture PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let session = AcpConversationSession::launch(fixture_config(&args))
+        .await
+        .expect("launch fixture actor");
+    let pid = read_pid(&pid_file);
+    let events = session
+        .prompt("overflow event queue")
+        .await
+        .expect("start overflowing prompt");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let events = collect_turn(events).await;
+
+    assert_eq!(events.len(), 65);
+    assert!(matches!(
+        events.last(),
+        Some(AcpTurnEvent::Failed(failure))
+            if failure.message.contains("produced updates faster")
+    ));
+    assert!(
+        !process_exists(pid),
+        "terminal failure preceded child reaping"
+    );
+}
+
+#[test]
+fn environment_variables_are_stripped_from_the_adapter() {
+    const CHILD_MARKER: &str = "ACP_ENV_STRIP_TEST_CHILD";
+    const REPORT_PATH: &str = "ACP_ENV_STRIP_TEST_REPORT";
+
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        let report_path = PathBuf::from(
+            std::env::var_os(REPORT_PATH).expect("child environment report path should be set"),
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("create child test runtime");
+        runtime.block_on(async {
+            let args = vec![
+                "--env-report-file".to_owned(),
+                report_path.to_string_lossy().into_owned(),
+            ];
+            let session = AcpConversationSession::launch(fixture_config(&args))
+                .await
+                .expect("launch fixture actor with stripped environment");
+            session.shutdown().await.expect("shut down fixture actor");
+        });
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(report_path).expect("read child environment report"),
+        )
+        .expect("parse child environment report");
+        assert_eq!(report["openaiApiKeyPresent"], false);
+        assert_eq!(report["codexApiKeyPresent"], false);
+        assert_eq!(report["unrelatedSecretPresent"], false);
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().expect("create environment report directory");
+    let report_path = temp_dir.path().join("environment.json");
+    let status = Command::new(std::env::current_exe().expect("find integration test executable"))
+        .args([
+            "--exact",
+            "environment_variables_are_stripped_from_the_adapter",
+        ])
+        .env(CHILD_MARKER, "1")
+        .env(REPORT_PATH, &report_path)
+        .env("OPENAI_API_KEY", "must-not-reach-adapter")
+        .env("CODEX_API_KEY", "must-not-reach-adapter")
+        .env("ACP_UNRELATED_SECRET", "must-not-reach-adapter")
+        .status()
+        .expect("run isolated environment stripping test");
+    assert!(
+        status.success(),
+        "isolated environment stripping test failed"
+    );
+}
+
+async fn wait_for_pid(path: &Path) -> i32 {
+    for _ in 0..40 {
+        if path.exists() {
+            return read_pid(path);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    read_pid(path)
+}
+
+fn event_kind(event: &AcpTurnEvent) -> &'static str {
+    match event {
+        AcpTurnEvent::TextDelta(_) => "text",
+        AcpTurnEvent::ReasoningDelta(_) => "reasoning",
+        AcpTurnEvent::PlanUpdated(_) => "plan",
+        AcpTurnEvent::ToolCallUpdated(_) => "tool",
+        AcpTurnEvent::UsageUpdated(_) => "usage",
+        AcpTurnEvent::Finished(_) => "finished",
+        AcpTurnEvent::Failed(_) => "failed",
+    }
+}
+
+fn read_pid(path: &Path) -> i32 {
+    std::fs::read_to_string(path)
+        .expect("fixture should record its PID")
+        .parse()
+        .expect("fixture PID should be numeric")
+}
+
+#[cfg(unix)]
+async fn assert_process_reaped(pid: i32) {
+    for _ in 0..40 {
+        if !process_exists(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!process_exists(pid), "fixture process {pid} was not reaped");
+}
+
+#[cfg(unix)]
+fn process_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 does not deliver a signal; it only queries process existence.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}

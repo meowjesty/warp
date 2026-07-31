@@ -24,7 +24,12 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "async-channel",
+ "async-io",
+ "async-process",
  "clap",
+ "command",
+ "futures",
  "instant",
  "libc",
  "serde",
@@ -15197,6 +15202,7 @@ dependencies = [
 name = "warp"
 version = "0.1.0"
 dependencies = [
+ "acp_client",
  "addr",
  "aha-reqwest-eventsource",
  "aho-corasick",

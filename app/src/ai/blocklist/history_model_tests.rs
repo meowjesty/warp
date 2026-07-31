@@ -21,9 +21,9 @@ use crate::ai::agent::conversation::{
 use crate::ai::agent::task::helper::MessageExt;
 use crate::ai::agent::todos::AIAgentTodoList;
 use crate::ai::agent::{
-    AIAgentExchange, AIAgentExchangeId, AIAgentInput, AIAgentOutputStatus, AIAgentTodo,
-    AIAgentTodoId, FinishedAIAgentOutput, RenderableAIError, Shared, TransientNetworkErrorKind,
-    UserQueryMode,
+    AIAgentExchange, AIAgentExchangeId, AIAgentInput, AIAgentOutputMessage, AIAgentOutputStatus,
+    AIAgentText, AIAgentTextSection, AIAgentTodo, AIAgentTodoId, FinishedAIAgentOutput, MessageId,
+    RenderableAIError, Shared, TransientNetworkErrorKind, UserQueryMode,
 };
 use crate::ai::ambient_agents::{
     AmbientAgentTaskId, AmbientConversationStatus, conversation_output_status_from_conversation,
@@ -2987,6 +2987,101 @@ fn test_initialize_output_for_response_stream_persists_updated_conversation_stat
             Some(server_token.as_str())
         );
         assert_eq!(restored.run_id().as_deref(), Some(run_id.as_str()));
+    });
+}
+
+#[test]
+fn local_output_snapshots_upsert_without_server_output_id() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        let history_model = app.add_singleton_model(|_| BlocklistAIHistoryModel::new_for_test());
+        let terminal_surface_id = EntityId::new();
+        let conversation_id = history_model.update(&mut app, |history, ctx| {
+            history.start_new_conversation(terminal_surface_id, false, false, false, ctx)
+        });
+        let stream_id = ResponseStreamId::new_for_test();
+
+        history_model.update(&mut app, |history, ctx| {
+            let exchange = create_exchange_with_query("query", Local::now(), None);
+            let task_id = history
+                .conversation(&conversation_id)
+                .expect("conversation should exist")
+                .get_root_task_id()
+                .clone();
+            history
+                .update_conversation_for_new_request_input(
+                    RequestInput {
+                        conversation_id,
+                        input_messages: HashMap::from([(task_id, exchange.input)]),
+                        working_directory: exchange.working_directory,
+                        model_id: exchange.model_id,
+                        coding_model_id: exchange.coding_model_id,
+                        cli_agent_model_id: exchange.cli_agent_model_id,
+                        computer_use_model_id: exchange.computer_use_model_id,
+                        shared_session_response_initiator: exchange.response_initiator,
+                        request_start_ts: exchange.start_time,
+                        supported_tools_override: None,
+                    },
+                    stream_id.clone(),
+                    terminal_surface_id,
+                    ctx,
+                )
+                .unwrap();
+            history.initialize_local_output_for_response_stream(
+                &stream_id,
+                conversation_id,
+                terminal_surface_id,
+                ctx,
+            );
+
+            for text in ["partial", "complete"] {
+                history.upsert_output_message_for_response_stream(
+                    &stream_id,
+                    conversation_id,
+                    terminal_surface_id,
+                    AIAgentOutputMessage::text(
+                        MessageId::new("local-message".to_string()),
+                        AIAgentText {
+                            sections: vec![AIAgentTextSection::PlainText {
+                                text: text.to_string().into(),
+                            }],
+                        },
+                    ),
+                    ctx,
+                );
+            }
+        });
+
+        history_model.read(&app, |history, _| {
+            let conversation = history
+                .conversation(&conversation_id)
+                .expect("conversation should exist");
+            let exchange_id = conversation
+                .new_exchange_ids_for_response(&stream_id)
+                .next()
+                .expect("stream should own an exchange");
+            let output = conversation
+                .exchange_with_id(exchange_id)
+                .expect("exchange should exist")
+                .output_status
+                .output()
+                .expect("local output should be initialized");
+            let output = output.get();
+
+            assert_eq!(output.server_output_id, None);
+            assert_eq!(output.messages.len(), 1);
+            let AIAgentOutputMessage {
+                message: crate::ai::agent::AIAgentOutputMessageType::Text(text),
+                ..
+            } = &output.messages[0]
+            else {
+                panic!("expected a text message");
+            };
+            let AIAgentTextSection::PlainText { text } = &text.sections[0] else {
+                panic!("expected plain text");
+            };
+            assert_eq!(text.text(), "complete");
+        });
     });
 }
 
