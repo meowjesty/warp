@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn test_nushell_input_reporting_sequence() {
+    let shell = Shell::new(ShellType::Nushell, None, None, HashSet::new(), None);
+
+    assert_eq!(
+        shell.input_reporting_sequence(),
+        Some([escape_sequences::C0::ESC, b'i'])
+    );
+}
+
+#[test]
 fn test_parse_history_bash() {
     let history_lines = "cat ~/.bash_history
 #1618089175

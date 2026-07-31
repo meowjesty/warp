@@ -86,6 +86,24 @@ fn test_nushell_bootstrap_env_mutating_helpers_are_env_commands() {
     assert!(script.contains("def --env warp_precmd []"));
     assert!(script.contains("def --env warp_run_generator_command [command_id command]"));
 }
+
+#[test]
+fn test_nushell_bootstrap_reports_input_and_edit_mode() {
+    let script = script_for_shell(ShellType::Nushell, &crate::ASSETS);
+    let script = decode_script(&script);
+
+    assert!(script.contains("def warp_report_input []"));
+    assert!(script.contains("event: { send: executehostcommand, cmd: \"warp_report_input\" }"));
+    assert!(script.contains("vi_mode_enabled: (warp_vi_mode_enabled)"));
+}
+
+#[test]
+fn test_nushell_subshell_bootstrap_resets_inherited_guard() {
+    let script = load_script("bundled/bootstrap/nu_init_subshell.nu", &crate::ASSETS);
+
+    assert!(script.contains("hide-env --ignore-errors WARP_BOOTSTRAPPED"));
+    assert!(script.contains("is_subshell: true"));
+}
 fn decode_script(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("should not fail to decode")
 }

@@ -167,8 +167,9 @@ impl Shell {
     pub fn input_reporting_sequence(&self) -> Option<[u8; 2]> {
         match self.shell_type {
             ShellType::PowerShell => Some([escape_sequences::C0::ESC, b'1']),
-            ShellType::Fish | ShellType::Zsh => Some([escape_sequences::C0::ESC, b'i']),
-            ShellType::Nushell => None,
+            ShellType::Fish | ShellType::Nushell | ShellType::Zsh => {
+                Some([escape_sequences::C0::ESC, b'i'])
+            }
             ShellType::Bash => self
                 .version
                 .as_ref()

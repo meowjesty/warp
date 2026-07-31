@@ -653,12 +653,11 @@ fn insert_command_name_variants(
 
     insert(command_name);
 
-    if shell_type == ShellType::Nushell {
-        if let Some(top_level_command) = command_name.split_whitespace().next() {
-            if top_level_command != command_name {
-                insert(top_level_command);
-            }
-        }
+    if shell_type == ShellType::Nushell
+        && let Some(top_level_command) = command_name.split_whitespace().next()
+        && top_level_command != command_name
+    {
+        insert(top_level_command);
     }
 }
 

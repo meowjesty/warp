@@ -429,6 +429,13 @@ pub struct AvailableShells {
     shell_counts: HashMap<String, usize>,
 }
 
+#[cfg(unix)]
+fn user_local_shell_search_paths(home_dir: Option<&Path>) -> Vec<PathBuf> {
+    home_dir
+        .map(|home_dir| vec![home_dir.join(".local/bin"), home_dir.join(".cargo/bin")])
+        .unwrap_or_default()
+}
+
 #[cfg(not(feature = "local_tty"))]
 impl AvailableShells {
     pub fn get_available_shells(&self) -> impl Iterator<Item = &AvailableShell> {
@@ -448,6 +455,9 @@ impl AvailableShells {
         let env_path = std::env::var_os("PATH").unwrap_or_default();
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut paths_to_search = std::env::split_paths(&env_path).collect::<Vec<PathBuf>>();
+
+        #[cfg(unix)]
+        paths_to_search.extend(user_local_shell_search_paths(dirs::home_dir().as_deref()));
 
         // The PATH here is limited since it doesn't include the locations added
         // by the user's login shell. We add the Homebrew installer locations to

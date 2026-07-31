@@ -44,6 +44,22 @@ if (($env.WARP_BOOTSTRAPPED? | default "") == "") {
         warp_send_json_message $message
     }
 
+    def warp_report_input [] {
+        warp_send_hook "InputBuffer" {
+            buffer: (commandline),
+            session_id: (warp_session_id)
+        }
+        commandline edit ""
+    }
+
+    def warp_vi_mode_enabled [] {
+        if (($env.config.edit_mode? | default "emacs") == "vi") {
+            "1"
+        } else {
+            ""
+        }
+    }
+
     def warp_send_generator_output_osc_pre_hex_encoded [hex_encoded_message] {
         let byte_count = ($hex_encoded_message | str length)
         print -n $"(ansi escape)]9277;A(char bel)($byte_count);($hex_encoded_message)(ansi escape)]9277;B(char bel)"
@@ -90,11 +106,11 @@ if (($env.WARP_BOOTSTRAPPED? | default "") == "") {
 
     def warp_os_category [] {
         let os_name = ($nu.os-info.name? | default "")
-        if (($os_name | str downcase) | str contains "macos") {
+        if (($os_name | str lowercase) | str contains "macos") {
             "MacOS"
-        } else if (($os_name | str downcase) | str contains "linux") {
+        } else if (($os_name | str lowercase) | str contains "linux") {
             "Linux"
-        } else if (($os_name | str downcase) | str contains "windows") {
+        } else if (($os_name | str lowercase) | str contains "windows") {
             "Windows"
         } else {
             ""
@@ -140,8 +156,14 @@ if (($env.WARP_BOOTSTRAPPED? | default "") == "") {
             return
         }
 
-        let git_branch = (try { ^git symbolic-ref --short HEAD | str trim } catch { "" })
-        let git_head = if $git_branch != "" { $git_branch } else { try { ^git rev-parse --short HEAD | str trim } catch { "" } }
+        let git_branch_result = (try { ^git symbolic-ref --short HEAD | complete } catch { {} })
+        let git_branch = ($git_branch_result.stdout? | default "" | str trim)
+        let git_head = if $git_branch != "" {
+            $git_branch
+        } else {
+            let git_head_result = (try { ^git rev-parse --short HEAD | complete } catch { {} })
+            $git_head_result.stdout? | default "" | str trim
+        }
 
         warp_send_hook "Precmd" {
             pwd: (pwd),
@@ -183,7 +205,7 @@ if (($env.WARP_BOOTSTRAPPED? | default "") == "") {
             keywords: $keywords,
             shell_version: $shell_version,
             shell_options: "",
-            vi_mode_enabled: "",
+            vi_mode_enabled: (warp_vi_mode_enabled),
             os_category: (warp_os_category),
             linux_distribution: (warp_linux_distribution),
             wsl_name: ($env.WSL_DISTRO_NAME? | default ""),
@@ -219,6 +241,13 @@ if (($env.WARP_BOOTSTRAPPED? | default "") == "") {
 
     $env.config = ($env.config | upsert hooks.pre_execution { default [] | append {|| warp_preexec (commandline) } })
     $env.config = ($env.config | upsert hooks.pre_prompt { default [] | append {|| warp_precmd } })
+    $env.config = ($env.config | upsert keybindings { default [] | append {
+        name: warp_report_input,
+        modifier: alt,
+        keycode: char_i,
+        mode: [emacs vi_insert vi_normal],
+        event: { send: executehostcommand, cmd: "warp_report_input" }
+    } })
 
     warp_precmd
     warp_bootstrapped

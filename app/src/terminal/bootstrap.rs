@@ -258,7 +258,10 @@ pub fn init_subshell_command(
         Some(shell_type) => {
             let subshell_script =
                 init_subshell_script_for_shell(shell_type, &crate::ASSETS, vars, session_id, ctx);
-            format!(r#" [ -z $WARP_BOOTSTRAPPED ] && eval '{subshell_script}'"#)
+            match shell_type {
+                ShellType::Nushell => subshell_script,
+                _ => format!(r#" [ -z $WARP_BOOTSTRAPPED ] && eval '{subshell_script}'"#),
+            }
         }
         None => init_subshell_script_for_unknown_shell(&crate::ASSETS, session_id),
     }
@@ -280,15 +283,17 @@ fn init_subshell_script_for_shell(
     let honor_ps1_env_var_value = if honor_ps1 { "1" } else { "0" };
 
     // Prepend environment variable settings to the script
-    let env_setup_script = format!(
-        "export WARP_HONOR_PS1={}; {}",
-        honor_ps1_env_var_value,
-        env_vars
-            .iter()
-            .map(|var| var.get_initialization_string(shell_type))
-            .collect_vec()
-            .join(" ")
-    );
+    let env_vars_script = env_vars
+        .iter()
+        .map(|var| var.get_initialization_string(shell_type))
+        .collect_vec()
+        .join(" ");
+    let env_setup_script = match shell_type {
+        ShellType::Nushell => {
+            format!("$env.WARP_HONOR_PS1 = \"{honor_ps1_env_var_value}\"; {env_vars_script}")
+        }
+        _ => format!("export WARP_HONOR_PS1={honor_ps1_env_var_value}; {env_vars_script}"),
+    };
 
     // Load and escape the shell-specific init script
     let shell_init_script = match shell_type {
@@ -299,8 +304,8 @@ fn init_subshell_script_for_shell(
         ShellType::Fish => {
             load_and_escape_script("bundled/bootstrap/fish_init_subshell.sh", assets)
         }
-        // TODO: Add Nushell subshell bootstrap support.
-        ShellType::Nushell => todo!(),
+        ShellType::Nushell => load_script("bundled/bootstrap/nu_init_subshell.nu", assets)
+            .replace("@@USING_CON_PTY_BOOLEAN@@", &(cfg!(windows).to_string())),
         // TODO(PLAT-750)
         ShellType::PowerShell => todo!(),
     };

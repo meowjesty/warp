@@ -15,6 +15,18 @@ fn make_available_shells(shells: Vec<AvailableShell>) -> AvailableShells {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn test_user_local_shell_search_paths() {
+    let home_dir = Path::new("/home/test-user");
+
+    assert_eq!(
+        user_local_shell_search_paths(Some(home_dir)),
+        vec![home_dir.join(".local/bin"), home_dir.join(".cargo/bin"),]
+    );
+    assert!(user_local_shell_search_paths(None).is_empty());
+}
+
 #[test]
 fn test_load_known_shells_with_empty_path_var() {
     FeatureFlag::ShellSelector.set_enabled(true);
