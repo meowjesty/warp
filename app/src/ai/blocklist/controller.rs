@@ -10,14 +10,18 @@ pub(super) mod shared_session;
 mod slash_command;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_family = "wasm"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
-use acp_client::AcpSessionStart;
+use acp_client::{AcpPrompt, AcpPromptBlock, AcpSessionStart};
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use ai::agent::action_result::AnyFileContent;
 use ai::skills::{ParsedSkill, SkillPathOrigin, SkillReference};
 use anyhow::anyhow;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use base64::Engine as _;
 use chrono::{DateTime, Local};
 use input_context::{input_context_for_request, parse_context_attachments};
 use itertools::Itertools;
@@ -434,6 +438,269 @@ impl InputQuery {
     }
 }
 
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+const MAX_ACP_PROMPT_BLOCKS: usize = 32;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+const MAX_ACP_PROMPT_BYTES: usize = 6 * 1024 * 1024;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+const MAX_ACP_IMAGES: usize = 8;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+const MAX_ACP_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn local_acp_prompt(
+    request_input: &RequestInput,
+    working_directory: &Path,
+) -> anyhow::Result<AcpPrompt> {
+    let mut inputs = request_input.input_messages.values().flatten();
+    let input = inputs
+        .next()
+        .ok_or_else(|| anyhow!("The local ACP backend requires an explicit user query"))?;
+    if inputs.next().is_some() {
+        return Err(anyhow!(
+            "The local ACP backend supports one explicit user query per turn"
+        ));
+    }
+    let AIAgentInput::UserQuery {
+        query,
+        context,
+        referenced_attachments,
+        ..
+    } = input
+    else {
+        return Err(anyhow!(
+            "The local ACP backend supports explicit user queries only"
+        ));
+    };
+    if query.trim().is_empty() {
+        return Err(anyhow!(
+            "The local ACP backend requires a non-empty user query"
+        ));
+    }
+
+    let mut blocks = vec![AcpPromptBlock::text(query.clone())];
+    let mut resource_ordinal = 0;
+    let mut image_count = 0;
+    for context in context.iter() {
+        match context {
+            AIAgentContext::SelectedText(text) if !text.is_empty() => {
+                blocks.push(AcpPromptBlock::text(text.clone()));
+            }
+            AIAgentContext::Image(image) => {
+                validate_acp_image(&image.data, &image.mime_type)?;
+                image_count += 1;
+                blocks.push(AcpPromptBlock::image(
+                    image.data.clone(),
+                    image.mime_type.clone(),
+                ));
+            }
+            AIAgentContext::ProjectRules { active_rules, .. } => {
+                for rule in active_rules {
+                    push_acp_file_context(&mut blocks, rule, &mut resource_ordinal)?;
+                }
+            }
+            AIAgentContext::File(file) => {
+                push_acp_file_context(&mut blocks, file, &mut resource_ordinal)?;
+            }
+            AIAgentContext::Block(_) => {
+                return Err(anyhow!(
+                    "Block attachments are not supported by the local ACP backend"
+                ));
+            }
+            AIAgentContext::Directory { .. }
+            | AIAgentContext::ExecutionEnvironment(_)
+            | AIAgentContext::CurrentTime { .. }
+            | AIAgentContext::Codebase { .. }
+            | AIAgentContext::Git { .. }
+            | AIAgentContext::Repository { .. }
+            | AIAgentContext::PullRequest { .. }
+            | AIAgentContext::Skills { .. }
+            | AIAgentContext::SelectedText(_) => {}
+        }
+    }
+
+    let mut attachments = referenced_attachments.iter().collect::<Vec<_>>();
+    attachments.sort_by(|(left_key, _), (right_key, _)| {
+        query
+            .find(left_key.as_str())
+            .unwrap_or(usize::MAX)
+            .cmp(&query.find(right_key.as_str()).unwrap_or(usize::MAX))
+            .then_with(|| left_key.cmp(right_key))
+    });
+    for (_, attachment) in attachments {
+        match attachment {
+            AIAgentAttachment::PlainText(text) => {
+                blocks.push(AcpPromptBlock::text(text.clone()));
+            }
+            AIAgentAttachment::DocumentContent { content, .. } => {
+                blocks.push(AcpPromptBlock::embedded_text_resource(
+                    content.clone(),
+                    acp_context_uri("document", resource_ordinal),
+                    Some("text/markdown".to_owned()),
+                ));
+                resource_ordinal += 1;
+            }
+            AIAgentAttachment::DiffHunk { diff_content, .. } => {
+                blocks.push(AcpPromptBlock::embedded_text_resource(
+                    diff_content.clone(),
+                    acp_context_uri("diff", resource_ordinal),
+                    Some("text/x-diff".to_owned()),
+                ));
+                resource_ordinal += 1;
+            }
+            AIAgentAttachment::FilePathReference {
+                file_name,
+                file_path,
+                ..
+            } => blocks.push(acp_file_resource_link(
+                file_name,
+                file_path,
+                working_directory,
+            )?),
+            AIAgentAttachment::DriveObject { .. } => {
+                return Err(anyhow!(
+                    "Warp Drive attachments cannot be sent to the local ACP backend"
+                ));
+            }
+            AIAgentAttachment::DiffSet { .. } => {
+                return Err(anyhow!(
+                    "Multi-file diff attachments are not supported by the local ACP backend"
+                ));
+            }
+            AIAgentAttachment::Block(_) => {
+                return Err(anyhow!(
+                    "Block attachments are not supported by the local ACP backend"
+                ));
+            }
+        }
+    }
+
+    if image_count > MAX_ACP_IMAGES {
+        return Err(anyhow!(
+            "Too many images were attached to the local ACP prompt"
+        ));
+    }
+    if blocks.len() > MAX_ACP_PROMPT_BLOCKS {
+        return Err(anyhow!(
+            "Too many attachments were added to the local ACP prompt"
+        ));
+    }
+    let prompt_bytes = blocks.iter().map(acp_prompt_block_bytes).sum::<usize>();
+    if prompt_bytes > MAX_ACP_PROMPT_BYTES {
+        return Err(anyhow!(
+            "The local ACP prompt and attachments are too large"
+        ));
+    }
+
+    Ok(AcpPrompt::new(blocks))
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn push_acp_file_context(
+    blocks: &mut Vec<AcpPromptBlock>,
+    file: &FileContext,
+    resource_ordinal: &mut usize,
+) -> anyhow::Result<()> {
+    let AnyFileContent::StringContent(content) = &file.content else {
+        return Err(anyhow!(
+            "Binary file context is not supported by the local ACP backend"
+        ));
+    };
+    blocks.push(AcpPromptBlock::embedded_text_resource(
+        content.clone(),
+        acp_context_uri("file", *resource_ordinal),
+        Some("text/plain".to_owned()),
+    ));
+    *resource_ordinal += 1;
+    Ok(())
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn acp_context_uri(kind: &str, ordinal: usize) -> String {
+    format!("warp-context://local/{kind}/{ordinal}")
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn acp_file_resource_link(
+    file_name: &str,
+    file_path: &str,
+    working_directory: &Path,
+) -> anyhow::Result<AcpPromptBlock> {
+    let root = working_directory
+        .canonicalize()
+        .map_err(|_| anyhow!("The local ACP working directory is unavailable"))?;
+    let path = Path::new(file_path);
+    if !path.is_absolute() {
+        return Err(anyhow!("A local ACP file attachment path is not absolute"));
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|_| anyhow!("A local ACP file attachment is unavailable"))?;
+    if !path.starts_with(&root) || !path.is_file() {
+        return Err(anyhow!(
+            "A local ACP file attachment is outside the authorized working directory"
+        ));
+    }
+    let uri = url::Url::from_file_path(&path)
+        .map_err(|_| anyhow!("A local ACP file attachment path cannot be represented"))?;
+    let size = path
+        .metadata()
+        .ok()
+        .and_then(|metadata| i64::try_from(metadata.len()).ok());
+    Ok(AcpPromptBlock::resource_link(
+        file_name.to_owned(),
+        uri.to_string(),
+        None,
+        size,
+    ))
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn validate_acp_image(data: &str, mime_type: &str) -> anyhow::Result<()> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| anyhow!("An attached image contains invalid base64 data"))?;
+    if bytes.len() > MAX_ACP_IMAGE_BYTES {
+        return Err(anyhow!(
+            "An attached image is too large for the local ACP backend"
+        ));
+    }
+    let matches_mime = match mime_type {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => {
+            bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|tag| tag == b"WEBP")
+        }
+        _ => false,
+    };
+    if !matches_mime {
+        return Err(anyhow!(
+            "An attached image does not match a supported image MIME type"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn acp_prompt_block_bytes(block: &AcpPromptBlock) -> usize {
+    match block {
+        AcpPromptBlock::Text(text) => text.len(),
+        AcpPromptBlock::Image { data, mime_type } => data.len() + mime_type.len(),
+        AcpPromptBlock::EmbeddedTextResource {
+            text,
+            uri,
+            mime_type,
+        } => text.len() + uri.len() + mime_type.as_ref().map_or(0, String::len),
+        AcpPromptBlock::ResourceLink {
+            name,
+            uri,
+            mime_type,
+            size: _,
+        } => name.len() + uri.len() + mime_type.as_ref().map_or(0, String::len),
+    }
+}
+
 impl BlocklistAIController {
     /// Returns the bundled-skill catalog origin for this controller's active session.
     pub fn skill_path_origin(&self, ctx: &AppContext) -> SkillPathOrigin {
@@ -718,7 +985,16 @@ impl BlocklistAIController {
             self.cancel_conversation_progress(active_conversation_id, cancellation_reason, ctx);
         }
 
-        if let Some(slash_command_request) = SlashCommandRequest::from_query(query.as_str()) {
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        let is_local_acp_command = ctx.has_singleton_model::<AcpSessionManager>()
+            && AcpSessionManager::as_ref(ctx)
+                .is_available_command_input(conversation_id, query.as_str());
+        #[cfg(not(all(not(target_family = "wasm"), feature = "local_fs")))]
+        let is_local_acp_command = false;
+
+        if !is_local_acp_command
+            && let Some(slash_command_request) = SlashCommandRequest::from_query(query.as_str())
+        {
             // Only fired queued rows carry `queued_query_id`. For those rows, keep slash commands
             // (e.g. queued `/compact`) on the conversation they were queued on; direct slash
             // submissions still re-derive their target from the current UI selection.
@@ -735,7 +1011,11 @@ impl BlocklistAIController {
             return;
         }
 
-        let (query, user_query_mode) = extract_user_query_mode(query);
+        let (query, user_query_mode) = if is_local_acp_command {
+            (query, UserQueryMode::Normal)
+        } else {
+            extract_user_query_mode(query)
+        };
 
         // Attribute /orchestrate queries to the slash-command entry surface.
         if matches!(user_query_mode, UserQueryMode::Orchestrate) {
@@ -2684,16 +2964,6 @@ impl BlocklistAIController {
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
         let conversation_id = request_input.conversation_id;
-        let prompt = request_input
-            .all_inputs()
-            .filter_map(AIAgentInput::user_query)
-            .filter(|query| !query.trim().is_empty())
-            .join("\n\n");
-        if prompt.is_empty() {
-            return Err(anyhow!(
-                "The local ACP backend currently supports explicit user queries only"
-            ));
-        }
 
         let history_model = BlocklistAIHistoryModel::handle(ctx);
         let (agent_id, session_start) = {
@@ -2733,6 +3003,7 @@ impl BlocklistAIController {
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
+        let prompt = local_acp_prompt(&request_input, &working_directory)?;
         let launch_config =
             approved_local_acp_launch_config(working_directory, &agent_id, session_start, ctx)?;
         let model_id = request_input.model_id.clone();
@@ -3119,7 +3390,7 @@ impl BlocklistAIController {
                 }
                 AgentBackendEvent::PermissionRequested(request) => {
                     AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
-                        manager.register_permission(conversation_id, request.clone(), ctx);
+                        manager.register_permission(conversation_id, request.as_ref().clone(), ctx);
                     });
                 }
                 AgentBackendEvent::ConfigOptionsUpdated(options) => {

@@ -3,13 +3,15 @@ use std::path::PathBuf;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, Implementation,
-    InitializeResponse, LoadSessionResponse, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptResponse,
-    RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory,
+    AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
+    ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, Implementation, InitializeResponse,
+    LoadSessionResponse, McpCapabilities, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
+    PromptResponse, RequestPermissionRequest, SessionAdditionalDirectoriesCapabilities,
+    SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOption, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
     StopReason, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind, UsageUpdate,
+    ToolKind, UnstructuredCommandInput, UsageUpdate,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
@@ -59,6 +61,34 @@ struct Args {
     /// Optional test-only path that records whether forbidden keys reached the fixture.
     #[arg(long)]
     env_report_file: Option<PathBuf>,
+
+    /// Optional test-only path that captures received JSON-RPC requests.
+    #[arg(long)]
+    request_report_file: Option<PathBuf>,
+
+    #[arg(long)]
+    image_capability: bool,
+
+    #[arg(long)]
+    embedded_context_capability: bool,
+
+    #[arg(long)]
+    additional_directories_capability: bool,
+
+    #[arg(long)]
+    mcp_http_capability: bool,
+
+    #[arg(long)]
+    mcp_sse_capability: bool,
+
+    #[arg(long)]
+    commands_before_session: bool,
+
+    #[arg(long)]
+    commands_during_load: bool,
+
+    #[arg(long)]
+    commands_during_prompt: bool,
 }
 
 #[tokio::main]
@@ -87,9 +117,15 @@ async fn main() -> Result<()> {
     let mut lines = BufReader::new(stdin).lines();
     let mut writer = BufWriter::new(stdout);
     let mut fixture_config = FixtureConfig::default();
+    let mut request_report = Vec::new();
 
     while let Some(line) = lines.next_line().await.context("read ACP request")? {
         let message: Value = serde_json::from_str(&line).context("parse ACP request")?;
+        request_report.push(message.clone());
+        if let Some(path) = &args.request_report_file {
+            std::fs::write(path, serde_json::to_vec(&request_report)?)
+                .with_context(|| format!("write fixture request report to {}", path.display()))?;
+        }
         let method = message
             .get("method")
             .and_then(Value::as_str)
@@ -101,11 +137,26 @@ async fn main() -> Result<()> {
                 if matches!(args.behavior, Behavior::HangOnInitialize) {
                     future::pending::<()>().await;
                 }
-                let result = InitializeResponse::new(ProtocolVersion::V1)
-                    .agent_capabilities(
-                        AgentCapabilities::new()
-                            .load_session(!matches!(args.behavior, Behavior::NoLoadCapability)),
+                let capabilities = AgentCapabilities::new()
+                    .load_session(!matches!(args.behavior, Behavior::NoLoadCapability))
+                    .prompt_capabilities(
+                        PromptCapabilities::new()
+                            .image(args.image_capability)
+                            .embedded_context(args.embedded_context_capability),
                     )
+                    .session_capabilities(
+                        SessionCapabilities::new().additional_directories(
+                            args.additional_directories_capability
+                                .then(SessionAdditionalDirectoriesCapabilities::new),
+                        ),
+                    )
+                    .mcp_capabilities(
+                        McpCapabilities::new()
+                            .http(args.mcp_http_capability)
+                            .sse(args.mcp_sse_capability),
+                    );
+                let result = InitializeResponse::new(ProtocolVersion::V1)
+                    .agent_capabilities(capabilities)
                     .agent_info(Implementation::new("warp-acp-echo-fixture", "0.1.0"));
                 write_response(&mut writer, required_id(id, method)?, result).await?;
             }
@@ -123,6 +174,9 @@ async fn main() -> Result<()> {
             "session/new" => {
                 if matches!(args.behavior, Behavior::HangOnNewSession) {
                     future::pending::<()>().await;
+                }
+                if args.commands_before_session {
+                    write_available_commands(&mut writer, "before-session").await?;
                 }
                 let response = response_with_config_options(
                     NewSessionResponse::new(SESSION_ID),
@@ -152,6 +206,9 @@ async fn main() -> Result<()> {
                     ))),
                 )
                 .await?;
+                if args.commands_during_load {
+                    write_available_commands(&mut writer, "during-load").await?;
+                }
                 let response =
                     response_with_config_options(LoadSessionResponse::new(), &fixture_config)?;
                 write_response(&mut writer, required_id(id, method)?, response).await?;
@@ -175,6 +232,7 @@ async fn main() -> Result<()> {
                         &mut lines,
                         &mut writer,
                         &mut fixture_config,
+                        args.commands_during_prompt,
                     )
                     .await?;
                 }
@@ -205,6 +263,7 @@ async fn handle_prompt(
     lines: &mut Lines<BufReader<Stdin>>,
     writer: &mut BufWriter<Stdout>,
     fixture_config: &mut FixtureConfig,
+    commands_during_prompt: bool,
 ) -> Result<()> {
     let prompt = message
         .pointer("/params/prompt/0/text")
@@ -218,6 +277,10 @@ async fn handle_prompt(
         )))),
     )
     .await?;
+
+    if commands_during_prompt {
+        write_available_commands(writer, "during-prompt").await?;
+    }
 
     if prompt.contains("permission") {
         let permission_result = request_permission(lines, writer).await?;
@@ -402,23 +465,53 @@ async fn write_normalization_updates(writer: &mut BufWriter<Stdout>) -> Result<(
         SessionUpdate::ToolCall(
             ToolCall::new("fixture-normalize-tool", "Normalize fixture output")
                 .kind(ToolKind::Execute)
-                .status(ToolCallStatus::InProgress),
+                .status(ToolCallStatus::InProgress)
+                .raw_input(json!({"secretInput": "fixture raw input"}))
+                .raw_output(json!({"secretOutput": "fixture initial output"}))
+                .meta(serde_json::Map::from_iter([(
+                    "fixtureMeta".to_owned(),
+                    json!("fixture initial metadata"),
+                )])),
         ),
     )
     .await?;
     write_session_update(
         writer,
-        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            "fixture-normalize-tool",
-            ToolCallUpdateFields::new()
-                .status(ToolCallStatus::Completed)
-                .content(vec!["fixture tool output".into()]),
-        )),
+        SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(
+                "fixture-normalize-tool",
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::Completed)
+                    .content(vec!["fixture tool output".into()])
+                    .raw_input(json!({"secretInput": "fixture replacement input"}))
+                    .raw_output(json!({"secretOutput": "fixture replacement output"})),
+            )
+            .meta(serde_json::Map::from_iter([(
+                "fixtureMeta".to_owned(),
+                json!("fixture update metadata"),
+            )])),
+        ),
     )
     .await?;
     write_session_update(
         writer,
         SessionUpdate::UsageUpdate(UsageUpdate::new(128, 4096).cost(Cost::new(0.0, "USD"))),
+    )
+    .await
+}
+
+async fn write_available_commands(writer: &mut BufWriter<Stdout>, phase: &str) -> Result<()> {
+    write_session_update(
+        writer,
+        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
+            AvailableCommand::new(
+                format!("fixture-{phase}"),
+                format!("Fixture command published {phase}"),
+            )
+            .input(AvailableCommandInput::Unstructured(
+                UnstructuredCommandInput::new("optional input"),
+            )),
+        ])),
     )
     .await
 }

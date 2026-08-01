@@ -8,7 +8,7 @@ async fn cancellation_before_turn_start_emits_completion_without_launching() {
 
     run_turn(RunTurnRequest {
         conversation_id: AIConversationId::new(),
-        prompt: "ignored".to_string(),
+        prompt: AcpPrompt::text("ignored"),
         launch_config: ApprovedAcpLaunchConfig(AcpLaunchConfig::new("ignored", "/tmp")),
         sessions: AcpSessionRegistry::default(),
         cancelled,
@@ -38,6 +38,7 @@ fn launch_config_requires_the_exact_confirmed_fingerprint() {
     let launch_settings = AcpAgentLaunchSettings {
         executable: PathBuf::from("custom-acp"),
         args: vec!["--mode".to_string(), "test".to_string()],
+        allowed_mcp_server_ids: Vec::new(),
     };
     let agent = AcpAgentConfig::codex_with_launch_settings(&launch_settings);
 
@@ -70,6 +71,7 @@ fn launch_config_rejects_changed_or_empty_executables() {
     let changed = AcpAgentLaunchSettings {
         executable: PathBuf::from("changed-acp"),
         args: Vec::new(),
+        allowed_mcp_server_ids: Vec::new(),
     };
     assert!(
         approved_launch_config(
@@ -85,6 +87,7 @@ fn launch_config_rejects_changed_or_empty_executables() {
     let empty = AcpAgentLaunchSettings {
         executable: PathBuf::new(),
         args: Vec::new(),
+        allowed_mcp_server_ids: Vec::new(),
     };
     assert!(
         approved_launch_config(
@@ -249,6 +252,9 @@ fn partial_tool_updates_preserve_previous_snapshot_fields() {
             status: Some(AcpToolStatus::InProgress),
             content: None,
             locations: None,
+            raw_input: None,
+            raw_output: None,
+            meta: None,
         },
     );
     apply_tool_call_update(
@@ -260,6 +266,9 @@ fn partial_tool_updates_preserve_previous_snapshot_fields() {
             status: Some(AcpToolStatus::Completed),
             content: Some(vec![AcpToolContent::Text("All checks passed".to_string())]),
             locations: None,
+            raw_input: None,
+            raw_output: None,
+            meta: None,
         },
     );
 
@@ -267,4 +276,41 @@ fn partial_tool_updates_preserve_previous_snapshot_fields() {
         format_tool_call(&snapshot),
         "### Run checks\n\n**Tool:** execute  \n**Status:** completed\n\nAll checks passed"
     );
+}
+
+#[test]
+fn structured_tool_details_render_without_codex_identifiers() {
+    let mut snapshot = ToolCallSnapshot {
+        title: Some("Web search".to_owned()),
+        kind: Some(AcpToolKind::Search),
+        status: Some(AcpToolStatus::Completed),
+        raw_input: Some(AcpRedactedValue::new(serde_json::json!({
+            "type": "webSearch",
+            "query": "agent `client` protocol",
+            "agentThreadId": "must-not-render"
+        }))),
+        meta: Some(AcpRedactedValue::new(serde_json::json!({
+            "codex": {
+                "subagent": {
+                    "threadId": "thread-secret",
+                    "path": "/private/agent",
+                    "activity": "completed"
+                }
+            }
+        }))),
+        ..Default::default()
+    };
+
+    let markdown = format_tool_call(&snapshot);
+
+    assert!(markdown.contains("**Search query:** `agent \\`client\\` protocol`"));
+    assert!(markdown.contains("**Codex subagent:** completed"));
+    assert!(!markdown.contains("must-not-render"));
+    assert!(!markdown.contains("thread-secret"));
+    assert!(!markdown.contains("/private/agent"));
+
+    snapshot.raw_output = Some(AcpRedactedValue::new(serde_json::json!({
+        "authorization": "must-not-render"
+    })));
+    assert!(!format_tool_call(&snapshot).contains("authorization"));
 }

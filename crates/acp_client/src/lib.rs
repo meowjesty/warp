@@ -7,6 +7,7 @@
 mod error;
 mod event;
 mod process;
+mod protocol;
 mod session;
 
 use std::path::PathBuf;
@@ -15,9 +16,9 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientRequest, ContentBlock, ExtRequest, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    CancelNotification, ClientCapabilities, ClientRequest, ContentBlock, ExtRequest,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
     SessionNotification, SessionUpdate, SetSessionModeRequest, TextContent,
 };
@@ -33,6 +34,10 @@ pub use event::{
     AcpTurnFailure, AcpUsage,
 };
 pub use process::{AcpExecutableReadiness, executable_readiness};
+pub use protocol::{
+    AcpAgentCapabilities, AcpAvailableCommand, AcpMcpEnvironmentVariable, AcpMcpHttpHeader,
+    AcpMcpServer, AcpPrompt, AcpPromptBlock, AcpRedactedValue,
+};
 use serde::Serialize;
 use serde_json::json;
 pub use session::{
@@ -181,7 +186,10 @@ pub async fn run_probe(config: AcpAgentConfig, options: ProbeOptions) -> Result<
             AcpAgent::new(config),
             move |connection: ConnectionTo<Agent>| async move {
                 let initialize = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(ClientCapabilities::default()),
+                    )
                     .block_task()
                     .await?;
                 let auth_status = if query_authentication_status {
@@ -298,7 +306,10 @@ pub async fn run_load_probe(
             AcpAgent::new(config),
             move |connection: ConnectionTo<Agent>| async move {
                 let initialize = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(ClientCapabilities::default()),
+                    )
                     .block_task()
                     .await?;
                 let auth_status = if query_authentication_status {

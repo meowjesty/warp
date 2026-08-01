@@ -1,3 +1,5 @@
+use crate::protocol::AcpRedactedValue;
+
 /// A normalized event emitted while an ACP prompt turn is active.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcpTurnEvent {
@@ -139,6 +141,12 @@ pub struct AcpToolCallUpdate {
     pub content: Option<Vec<AcpToolContent>>,
     /// `Some` replaces the complete location collection; `None` means unchanged.
     pub locations: Option<Vec<AcpToolLocation>>,
+    /// `Some` replaces the raw input; `None` means unchanged.
+    pub raw_input: Option<AcpRedactedValue>,
+    /// `Some` replaces the raw output; `None` means unchanged.
+    pub raw_output: Option<AcpRedactedValue>,
+    /// Metadata attached to this tool call or update.
+    pub meta: Option<AcpRedactedValue>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

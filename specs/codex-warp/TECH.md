@@ -1157,6 +1157,74 @@ Add independently, with capability checks and tests:
 
 Each feature must update initialize capability advertisement only after it is implemented.
 
+#### Phase 7 result (2026-08-01)
+
+The pinned ACP V1 SDK and Codex adapter support a useful advanced subset, but not every item has a
+safe end-to-end Warp mapping. Phase 7 therefore keeps each capability independent and fails closed
+instead of dropping user-selected context or widening the adapter's authority implicitly.
+
+**Implemented and capability-gated**
+
+- `acp_client` now carries ordered, SDK-independent text, image, embedded-text-resource, and
+  resource-link prompt blocks. Text and resource links use baseline ACP support; image and embedded
+  resources are rejected before `session/prompt` unless the adapter advertised the corresponding
+  prompt capability. Prompt and raw metadata debug output is redacted.
+- The app sends the exact user query as the first block, then ordered selected text, validated image
+  context, text file/rule context, and deterministically ordered explicit text/document/diff/file
+  attachments. Images have MIME/signature, count, decoded-size, and aggregate prompt bounds. Drive
+  objects, binary files, blocks, multi-file diffs, paths outside the canonical working directory,
+  and unsupported explicit attachment forms fail before launch rather than being silently omitted.
+- The runtime canonicalizes, deduplicates, and capability-checks additional workspace directories
+  and sends the complete ordered list on both `session/new` and `session/load`. Warp currently sends
+  an empty list because indexed codebases, project rules, and other open terminal directories do not
+  constitute explicit consent to widen an external agent's filesystem scope.
+- Session setup accepts neutral stdio, HTTP, and SSE MCP definitions. Stdio is baseline; HTTP and SSE
+  require the adapter's advertised transport capability. Warp's device-local Codex setting contains
+  an explicit installation-ID allowlist, included in the launch-confirmation fingerprint. App-level
+  resolution performs exact UUID lookup and currently forwards only installed templatable stdio
+  servers with fully resolved values, no custom working directory, and a securely resolved absolute
+  executable. Environment values remain redacted from diagnostics.
+- Available commands are retained as bounded session state, including updates published before a
+  load response or outside a turn. Shared GUI/TUI completion displays only commands advertised for
+  the exact active ACP conversation, preserves owned descriptions and hints, shadows colliding Warp
+  commands, revalidates stale rows, and sends the exact adapter command text through the ordinary
+  local query path. This covers Codex review commands (`/review`, `/review-branch`, and
+  `/review-commit`) without inventing a separate review request.
+- Config-option updates replace the session snapshot during and between turns, so model and other
+  adapter configuration refreshes remain visible to both front-ends.
+- Tool calls retain redaction-safe `rawInput`, `rawOutput`, and `_meta` values. Known Codex web-search
+  queries and subagent lifecycle activity render as sanitized deterministic details; thread IDs,
+  subagent paths, arbitrary raw JSON, and Oz-agent semantics are never exposed. Review/guardian
+  content continues through standard ACP tool content rather than being reinterpreted as a Warp
+  action.
+
+**Intentionally unavailable or blocked**
+
+- Warp does not advertise ACP filesystem or terminal client methods. No request handlers were added;
+  optional Warp-backed methods remain deferred until they can use shared authorization, path, and
+  terminal services safely.
+- Automatic additional-directory derivation is deferred until Warp has an explicit selection,
+  authorization, persistence, and resumed-session scope policy.
+- File-based MCP installations do not yet have a durable non-secret identity. Remote Warp MCP
+  definitions also do not distinguish streamable HTTP from legacy SSE before runtime probing, ACP
+  cannot represent a custom stdio working directory, and local ACP sessions have no safe source for
+  Warp-managed secret or OAuth values. These allowlisted cases fail closed; Warp never forwards all
+  active MCP servers.
+- The adapter's optional unstable `providers` capability is still omitted by the default Rust schema
+  feature surface. Provider/model routing beyond standard session config options remains SDK-blocked.
+- Audio prompt blocks and unstable ACP-over-ACP MCP transport are out of scope for the pinned stable
+  capability surface.
+
+**Deterministic verification**
+
+- `acp_client` fixture coverage exercises typed prompt ordering, image and embedded-resource
+  rejection, capability snapshots, explicit empty client filesystem/terminal advertisement,
+  additional directories on new/load, stdio and HTTP MCP gates, command publication before/during
+  turns and before load responses, config refresh, and redacted raw tool metadata.
+- App and TUI focused coverage exercises deterministic attachment ordering, Drive/image rejection,
+  dynamic command parsing/collision/stale selection, owned command hints, and sanitized structured
+  tool rendering.
+
 ### Phase 8 — Account-independence audit, hardening, and cross-platform verification
 
 Work:

@@ -34,7 +34,7 @@ pub(crate) enum AgentBackendEvent {
     PlanUpdated(AgentBackendContentSnapshot),
     ToolCallUpdated(AgentBackendContentSnapshot),
     #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
-    PermissionRequested(acp_client::AcpPermissionRequest),
+    PermissionRequested(Box<acp_client::AcpPermissionRequest>),
     #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
     ConfigOptionsUpdated(Vec<acp_client::AcpSessionConfigOption>),
     UsageUpdated(AgentBackendUsage),

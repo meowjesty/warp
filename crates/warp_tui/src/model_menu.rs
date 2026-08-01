@@ -144,7 +144,8 @@ impl TuiModelMenuModel {
                         model.refresh_rows(ctx);
                     }
                     AcpSessionManagerEvent::PermissionChanged(_)
-                    | AcpSessionManagerEvent::ConfigOptionsChanged(_) => {}
+                    | AcpSessionManagerEvent::ConfigOptionsChanged(_)
+                    | AcpSessionManagerEvent::AvailableCommandsChanged(_) => {}
                 }
             });
         }

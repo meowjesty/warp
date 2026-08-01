@@ -56,6 +56,7 @@ impl AcpAgentConfig {
         Self {
             executable: settings.executable.clone(),
             args: settings.args.clone(),
+            allowed_mcp_server_ids: settings.allowed_mcp_server_ids.clone(),
             ..Self::codex()
         }
     }
@@ -70,11 +71,14 @@ impl AcpAgentConfig {
 
     pub fn launch_fingerprint(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"warp-acp-launch-config-v1\0");
+        hasher.update(b"warp-acp-launch-config-v2\0");
         update_launch_fingerprint(&mut hasher, self.id.as_str().as_bytes());
         update_launch_fingerprint(&mut hasher, self.executable.as_os_str().as_encoded_bytes());
         for argument in &self.args {
             update_launch_fingerprint(&mut hasher, argument.as_bytes());
+        }
+        for server_id in &self.allowed_mcp_server_ids {
+            update_launch_fingerprint(&mut hasher, server_id.as_bytes());
         }
         format!("{:x}", hasher.finalize())
     }

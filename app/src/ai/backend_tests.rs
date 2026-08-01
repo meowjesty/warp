@@ -35,6 +35,7 @@ fn launch_fingerprint_is_stable_and_covers_executable_and_ordered_arguments() {
     let settings = AcpAgentLaunchSettings {
         executable: PathBuf::from("codex-acp"),
         args: vec!["--model".to_owned(), "gpt-5".to_owned()],
+        allowed_mcp_server_ids: vec!["server-a".to_owned()],
     };
     let config = AcpAgentConfig::codex_with_launch_settings(&settings);
     let fingerprint = config.launch_fingerprint();
@@ -48,11 +49,18 @@ fn launch_fingerprint_is_stable_and_covers_executable_and_ordered_arguments() {
         AcpAgentConfig::codex_with_launch_settings(&changed_executable).launch_fingerprint()
     );
 
-    let mut reordered_arguments = settings;
+    let mut reordered_arguments = settings.clone();
     reordered_arguments.args.reverse();
     assert_ne!(
         fingerprint,
         AcpAgentConfig::codex_with_launch_settings(&reordered_arguments).launch_fingerprint()
+    );
+
+    let mut changed_allowlist = settings;
+    changed_allowlist.allowed_mcp_server_ids = vec!["server-b".to_owned()];
+    assert_ne!(
+        fingerprint,
+        AcpAgentConfig::codex_with_launch_settings(&changed_allowlist).launch_fingerprint()
     );
 }
 

@@ -48,6 +48,8 @@ use crate::workspaces::user_workspaces::UserWorkspaces;
 pub struct AcpAgentLaunchSettings {
     pub executable: PathBuf,
     pub args: Vec<String>,
+    /// Device-local UUIDs of installed MCP servers explicitly shared with this ACP agent.
+    pub allowed_mcp_server_ids: Vec<String>,
 }
 
 impl Default for AcpAgentLaunchSettings {
@@ -55,6 +57,7 @@ impl Default for AcpAgentLaunchSettings {
         Self {
             executable: PathBuf::from("codex-acp"),
             args: Vec::new(),
+            allowed_mcp_server_ids: Vec::new(),
         }
     }
 }
@@ -1210,7 +1213,7 @@ define_settings_group!(AISettings, settings: [
         private: false,
         toml_path: "agents.acp.codex",
         max_table_depth: 1,
-        description: "Configures the local Codex ACP executable and argument vector.",
+        description: "Configures the local Codex ACP executable, argument vector, and explicitly allowed MCP server installation IDs.",
     },
     confirmed_codex_acp_launch_config_hash: ConfirmedCodexAcpLaunchConfigHash {
         type: Option<String>,

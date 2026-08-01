@@ -1,20 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use acp_client::{
-    AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPermissionDecision,
-    AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan,
-    AcpPlanPriority, AcpPlanStatus, AcpSessionConfigOption, AcpSessionConfigValue,
-    AcpSessionHandle, AcpSessionStart, AcpToolCallUpdate, AcpToolContent, AcpToolKind,
-    AcpToolLocation, AcpToolStatus, AcpTurnEvent,
+    AcpAvailableCommand, AcpConversationSession, AcpErrorKind, AcpExecutableReadiness,
+    AcpFinishReason, AcpLaunchConfig, AcpMcpEnvironmentVariable, AcpMcpServer,
+    AcpPermissionDecision, AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId,
+    AcpPlan, AcpPlanPriority, AcpPlanStatus, AcpPrompt, AcpRedactedValue, AcpSessionConfigOption,
+    AcpSessionConfigValue, AcpSessionHandle, AcpSessionStart, AcpToolCallUpdate, AcpToolContent,
+    AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent, executable_readiness,
 };
 use anyhow::{Context as _, anyhow};
 use futures::future::{BoxFuture, FutureExt, Shared};
+use handlebars::get_arguments;
 use parking_lot::Mutex;
 use settings::Setting;
 use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::{
@@ -25,6 +28,8 @@ use crate::ai::agent::CancellationReason;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryEvent;
 use crate::ai::blocklist::{BlocklistAIHistoryModel, ResponseStreamId};
+use crate::ai::mcp::parsing::resolve_json;
+use crate::ai::mcp::{MCPServer, MCPServerExt, TemplatableMCPServerManager, TransportType};
 use crate::settings::{AISettings, AcpAgentLaunchSettings};
 
 const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -187,6 +192,7 @@ struct AcpBackendPermissionEntry {
 pub enum AcpSessionManagerEvent {
     PermissionChanged(AcpBackendPermissionId),
     ConfigOptionsChanged(AIConversationId),
+    AvailableCommandsChanged(AIConversationId),
 }
 
 pub struct AcpSessionManager {
@@ -194,6 +200,7 @@ pub struct AcpSessionManager {
     next_permission_id: u64,
     permissions: HashMap<AcpBackendPermissionId, AcpBackendPermissionEntry>,
     config_options: HashMap<AIConversationId, Vec<AcpSessionConfigOption>>,
+    available_commands: HashMap<AIConversationId, Vec<AcpAvailableCommand>>,
 }
 
 impl AcpSessionManager {
@@ -225,6 +232,7 @@ impl AcpSessionManager {
             next_permission_id: 0,
             permissions: HashMap::new(),
             config_options: HashMap::new(),
+            available_commands: HashMap::new(),
         }
     }
 
@@ -241,6 +249,7 @@ impl AcpSessionManager {
         self.permissions
             .retain(|_, entry| entry.snapshot.conversation_id != conversation_id);
         self.config_options.remove(&conversation_id);
+        self.available_commands.remove(&conversation_id);
         let Some(session) = self.sessions.current(conversation_id) else {
             return;
         };
@@ -343,6 +352,46 @@ impl AcpSessionManager {
             .get(&conversation_id)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    pub fn set_available_commands(
+        &mut self,
+        conversation_id: AIConversationId,
+        commands: Vec<AcpAvailableCommand>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.available_commands.get(&conversation_id) == Some(&commands) {
+            return;
+        }
+        self.available_commands.insert(conversation_id, commands);
+        ctx.emit(AcpSessionManagerEvent::AvailableCommandsChanged(
+            conversation_id,
+        ));
+        ctx.notify();
+    }
+
+    pub fn available_commands(&self, conversation_id: AIConversationId) -> &[AcpAvailableCommand] {
+        self.available_commands
+            .get(&conversation_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn is_available_command_input(
+        &self,
+        conversation_id: AIConversationId,
+        input: &str,
+    ) -> bool {
+        let Some(command_name) = input
+            .trim()
+            .strip_prefix('/')
+            .and_then(|input| input.split_whitespace().next())
+        else {
+            return false;
+        };
+        self.available_commands(conversation_id)
+            .iter()
+            .any(|command| command.name == command_name)
     }
 
     pub fn set_config_option(
@@ -612,8 +661,12 @@ pub(crate) enum LocalAcpResponseStreamEvent {
 
 #[derive(Debug)]
 enum LocalAcpProducerEvent {
-    Turn(AcpTurnEvent),
+    Turn(Box<AcpTurnEvent>),
     SessionEstablished(String),
+    SessionState {
+        available_commands: Vec<AcpAvailableCommand>,
+        config_options: Vec<AcpSessionConfigOption>,
+    },
     CancellationCompleted,
     CancellationFailed,
 }
@@ -631,6 +684,9 @@ struct ToolCallSnapshot {
     status: Option<AcpToolStatus>,
     content: Vec<AcpToolContent>,
     locations: Vec<AcpToolLocation>,
+    raw_input: Option<AcpRedactedValue>,
+    raw_output: Option<AcpRedactedValue>,
+    meta: Option<AcpRedactedValue>,
 }
 
 #[derive(Clone, Debug)]
@@ -645,13 +701,13 @@ impl ApprovedAcpLaunchConfig {
 pub(crate) struct LocalAcpRequest {
     pub id: ResponseStreamId,
     pub conversation_id: AIConversationId,
-    pub prompt: String,
+    pub prompt: AcpPrompt,
     pub launch_config: ApprovedAcpLaunchConfig,
 }
 
 struct RunTurnRequest {
     conversation_id: AIConversationId,
-    prompt: String,
+    prompt: AcpPrompt,
     launch_config: ApprovedAcpLaunchConfig,
     sessions: AcpSessionRegistry,
     cancelled: Arc<AtomicBool>,
@@ -718,11 +774,11 @@ impl LocalAcpResponseStream {
                         }
                     } else {
                         let _ = events_tx
-                            .send(LocalAcpProducerEvent::Turn(AcpTurnEvent::Failed(
+                            .send(LocalAcpProducerEvent::Turn(Box::new(AcpTurnEvent::Failed(
                                 acp_client::AcpTurnFailure {
                                     message: error.to_string(),
                                 },
-                            )))
+                            ))))
                             .await;
                     }
                 }
@@ -825,7 +881,7 @@ impl LocalAcpResponseStream {
         ctx: &mut ModelContext<Self>,
     ) {
         match event {
-            LocalAcpProducerEvent::Turn(event) => self.handle_acp_event(event, ctx),
+            LocalAcpProducerEvent::Turn(event) => self.handle_acp_event(*event, ctx),
             LocalAcpProducerEvent::SessionEstablished(session_id) => {
                 if !self.cancelled.load(Ordering::Acquire) {
                     ctx.emit(LocalAcpResponseStreamEvent::SessionEstablished {
@@ -833,6 +889,15 @@ impl LocalAcpResponseStream {
                         session_id,
                     });
                 }
+            }
+            LocalAcpProducerEvent::SessionState {
+                available_commands,
+                config_options,
+            } => {
+                AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                    manager.set_available_commands(conversation_id, available_commands, ctx);
+                    manager.set_config_options(conversation_id, config_options, ctx);
+                });
             }
             LocalAcpProducerEvent::CancellationCompleted => {
                 self.cancellation_waiting_for_session = false;
@@ -898,7 +963,7 @@ impl LocalAcpResponseStream {
                 }
                 self.handle_tool_call_update(request.tool_call.clone(), ctx);
                 ctx.emit(LocalAcpResponseStreamEvent::Backend(
-                    AgentBackendEvent::PermissionRequested(request),
+                    AgentBackendEvent::PermissionRequested(Box::new(request)),
                 ));
             }
             AcpTurnEvent::ConfigOptionsUpdated(options) => {
@@ -1117,6 +1182,8 @@ async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    send_session_state(&session, &events_tx).await?;
+
     if started_session {
         let session_id = session
             .session_id()
@@ -1157,8 +1224,9 @@ async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
             sessions.remove_if_current(conversation_id, generation);
             let _ = managed_session.terminate().await;
         }
+        send_session_state(&session, &events_tx).await?;
         if events_tx
-            .send(LocalAcpProducerEvent::Turn(event))
+            .send(LocalAcpProducerEvent::Turn(Box::new(event)))
             .await
             .is_err()
         {
@@ -1172,6 +1240,19 @@ async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
     }
 }
 
+async fn send_session_state(
+    session: &AcpSessionHandle,
+    events_tx: &async_channel::Sender<LocalAcpProducerEvent>,
+) -> anyhow::Result<()> {
+    events_tx
+        .send(LocalAcpProducerEvent::SessionState {
+            available_commands: session.available_commands(),
+            config_options: session.config_options(),
+        })
+        .await
+        .map_err(|_| anyhow!("The local ACP event stream ended unexpectedly"))
+}
+
 pub(crate) fn approved_local_acp_launch_config(
     working_directory: PathBuf,
     agent_id: &AcpAgentId,
@@ -1179,16 +1260,102 @@ pub(crate) fn approved_local_acp_launch_config(
     ctx: &AppContext,
 ) -> anyhow::Result<ApprovedAcpLaunchConfig> {
     let settings = AISettings::as_ref(ctx);
-    approved_launch_config(
+    let launch_settings = settings.codex_acp_launch_config.value();
+    let mut config = approved_launch_config(
         working_directory,
         agent_id,
         session_start,
-        settings.codex_acp_launch_config.value(),
+        launch_settings,
         settings
             .confirmed_codex_acp_launch_config_hash
             .value()
             .as_deref(),
-    )
+    )?;
+    config.0.mcp_servers =
+        resolve_allowed_mcp_servers(&launch_settings.allowed_mcp_server_ids, ctx)?;
+    Ok(config)
+}
+
+fn resolve_allowed_mcp_servers(
+    allowed_server_ids: &[String],
+    ctx: &AppContext,
+) -> anyhow::Result<Vec<AcpMcpServer>> {
+    if allowed_server_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !ctx.has_singleton_model::<TemplatableMCPServerManager>() {
+        return Err(anyhow!("The local MCP server manager is unavailable"));
+    }
+
+    let manager = TemplatableMCPServerManager::as_ref(ctx);
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(allowed_server_ids.len());
+    for server_id in allowed_server_ids {
+        let installation_id = Uuid::parse_str(server_id)
+            .map_err(|_| anyhow!("A configured ACP MCP server ID is invalid"))?;
+        if !seen.insert(installation_id) {
+            return Err(anyhow!(
+                "The ACP MCP server allowlist contains a duplicate ID"
+            ));
+        }
+        let installation = manager
+            .get_installed_server(&installation_id)
+            .ok_or_else(|| anyhow!("A configured ACP MCP server is not installed"))?;
+        let resolved = resolve_json(installation);
+        if !get_arguments(&resolved).is_empty() {
+            return Err(anyhow!(
+                "A configured ACP MCP server has unresolved secret variables"
+            ));
+        }
+        let mut servers = MCPServer::from_user_json(&resolved)
+            .map_err(|_| anyhow!("A configured ACP MCP server definition is invalid"))?;
+        if servers.len() != 1 {
+            return Err(anyhow!(
+                "A configured ACP MCP installation must define exactly one server"
+            ));
+        }
+        let server = servers.pop().expect("exactly one MCP server was checked");
+        let MCPServer {
+            name,
+            transport_type,
+            ..
+        } = server;
+        match transport_type {
+            TransportType::CLIServer(server) => {
+                if server.cwd_parameter.is_some() {
+                    return Err(anyhow!(
+                        "ACP cannot forward an MCP server with a custom working directory"
+                    ));
+                }
+                let command = match executable_readiness(&server.command) {
+                    AcpExecutableReadiness::Ready { resolved_path } => resolved_path,
+                    AcpExecutableReadiness::NotFound => {
+                        return Err(anyhow!(
+                            "A configured ACP MCP server executable is unavailable"
+                        ));
+                    }
+                };
+                result.push(AcpMcpServer::Stdio {
+                    name,
+                    command,
+                    args: server.args,
+                    env: server
+                        .static_env_vars
+                        .into_iter()
+                        .map(|variable| {
+                            AcpMcpEnvironmentVariable::new(variable.name, variable.value)
+                        })
+                        .collect(),
+                });
+            }
+            TransportType::ServerSentEvents(_) => {
+                return Err(anyhow!(
+                    "Remote MCP forwarding is unavailable until Warp can distinguish HTTP from SSE transports"
+                ));
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn approved_launch_config(
@@ -1280,6 +1447,15 @@ fn apply_tool_call_update(snapshot: &mut ToolCallSnapshot, update: AcpToolCallUp
     if let Some(locations) = update.locations {
         snapshot.locations = locations;
     }
+    if let Some(raw_input) = update.raw_input {
+        snapshot.raw_input = Some(raw_input);
+    }
+    if let Some(raw_output) = update.raw_output {
+        snapshot.raw_output = Some(raw_output);
+    }
+    if let Some(meta) = update.meta {
+        snapshot.meta = Some(meta);
+    }
 }
 
 fn format_tool_call(snapshot: &ToolCallSnapshot) -> String {
@@ -1306,6 +1482,7 @@ fn format_tool_call(snapshot: &ToolCallSnapshot) -> String {
     };
 
     let mut markdown = format!("### {title}\n\n**Tool:** {kind}  \n**Status:** {status}");
+    append_structured_tool_detail(&mut markdown, snapshot);
     if !snapshot.locations.is_empty() {
         markdown.push_str("\n\n**Locations:**");
         for location in &snapshot.locations {
@@ -1343,6 +1520,51 @@ fn format_tool_call(snapshot: &ToolCallSnapshot) -> String {
         }
     }
     markdown
+}
+
+fn append_structured_tool_detail(markdown: &mut String, snapshot: &ToolCallSnapshot) {
+    if let Some(raw_input) = &snapshot.raw_input
+        && raw_input
+            .as_value()
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("webSearch")
+        && let Some(query) = raw_input
+            .as_value()
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+    {
+        markdown.push_str("\n\n**Search query:** `");
+        markdown.push_str(&query.replace('`', "\\`"));
+        markdown.push('`');
+    }
+
+    let subagent_activity = snapshot
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.as_value().pointer("/codex/subagent/activity"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            snapshot
+                .raw_input
+                .as_ref()
+                .and_then(|input| input.as_value().get("activityKind"))
+                .and_then(serde_json::Value::as_str)
+        });
+    if let Some(activity) = subagent_activity.and_then(normalize_subagent_activity) {
+        markdown.push_str("\n\n**Codex subagent:** ");
+        markdown.push_str(activity);
+    }
+}
+
+fn normalize_subagent_activity(activity: &str) -> Option<&'static str> {
+    match activity {
+        "started" => Some("started"),
+        "completed" => Some("completed"),
+        "failed" => Some("failed"),
+        "stopped" => Some("stopped"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

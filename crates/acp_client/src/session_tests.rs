@@ -1,7 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use super::{ActiveTurn, PendingPermission, SharedState, select_final_actor_error, send_terminal};
+use agent_client_protocol::schema::v1::{
+    AvailableCommand, AvailableCommandInput, UnstructuredCommandInput,
+};
+
+use super::{
+    ActiveTurn, MAX_AVAILABLE_COMMANDS, PendingPermission, SharedState,
+    normalize_available_commands, select_final_actor_error, send_terminal,
+};
 use crate::{
     AcpError, AcpErrorKind, AcpFinishReason, AcpPermissionDecision, AcpPermissionRequestId,
     AcpTurnEvent,
@@ -15,6 +22,31 @@ fn process_cleanup_failure_overrides_recorded_protocol_failure() {
     assert_eq!(
         select_final_actor_error(Some(protocol_error), Some(process_error.clone())),
         process_error
+    );
+}
+
+#[test]
+fn available_commands_are_bounded_and_invalid_entries_are_omitted() {
+    let mut commands = (0..MAX_AVAILABLE_COMMANDS + 4)
+        .map(|index| AvailableCommand::new(format!("command-{index}"), "description"))
+        .collect::<Vec<_>>();
+    commands[0] = AvailableCommand::new("invalid\nname", "description");
+    commands[1] = AvailableCommand::new("invalid-hint", "description").input(
+        AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("hint\u{7}")),
+    );
+    commands[2] = AvailableCommand::new("x".repeat(129), "description");
+    commands[3] = AvailableCommand::new("valid", "description").input(
+        AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("input")),
+    );
+
+    let normalized = normalize_available_commands(commands);
+
+    assert_eq!(normalized.len(), MAX_AVAILABLE_COMMANDS - 3);
+    assert_eq!(normalized[0].name, "valid");
+    assert_eq!(normalized[0].input_hint.as_deref(), Some("input"));
+    assert_eq!(
+        normalized.last().map(|command| command.name.as_str()),
+        Some("command-127")
     );
 }
 

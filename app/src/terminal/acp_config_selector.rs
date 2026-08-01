@@ -87,7 +87,8 @@ impl AcpConfigSelector {
                         ctx.notify();
                     }
                     AcpSessionManagerEvent::PermissionChanged(_)
-                    | AcpSessionManagerEvent::ConfigOptionsChanged(_) => {}
+                    | AcpSessionManagerEvent::ConfigOptionsChanged(_)
+                    | AcpSessionManagerEvent::AvailableCommandsChanged(_) => {}
                 },
             );
         }

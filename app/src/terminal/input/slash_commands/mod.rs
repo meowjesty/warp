@@ -58,7 +58,7 @@ use crate::terminal::input::inline_menu::{InlineMenuAction, InlineMenuType};
 use crate::terminal::input::message_bar::Message;
 use crate::terminal::input::models::InlineModelSelectorTab;
 use crate::terminal::input::slash_command_model::{
-    SlashCommandEntryState, UpdatedSlashCommandModel,
+    DynamicSlashCommand, SlashCommandEntryState, UpdatedSlashCommandModel,
 };
 use crate::terminal::input::{
     CompletionsTrigger, Event, Input, InputAction, InputSuggestionsMode, UserQueryMenuAction,
@@ -77,6 +77,7 @@ pub enum AcceptSlashCommandOrSavedPrompt {
     SlashCommand {
         id: SlashCommandId,
     },
+    DynamicCommand(DynamicSlashCommand),
     SavedPrompt {
         id: SyncId,
     },
@@ -368,6 +369,19 @@ impl Input {
                     self.open_completion_suggestions(CompletionsTrigger::SlashCommandAutoOpen, ctx);
                 }
             }
+            SlashCommandEntryState::DynamicCommand(detected_command) => {
+                if self.suggestions_mode_model.as_ref(ctx).is_slash_commands()
+                    && should_close_slash_command_menu_for_exact_match(
+                        self.inline_slash_commands_view
+                            .as_ref(ctx)
+                            .result_count(ctx),
+                        detected_command.argument.is_some(),
+                    )
+                {
+                    self.close_slash_commands_menu(ctx);
+                }
+                self.enter_ai_mode(Some(InputTypeAutoDetectionSource::SlashCommand), ctx);
+            }
             SlashCommandEntryState::SkillCommand(detected_skill) => {
                 // Hide the menu once the user has started typing the prompt
                 if self.suggestions_mode_model.as_ref(ctx).is_slash_commands()
@@ -436,6 +450,24 @@ impl Input {
                     },
                     ctx,
                 );
+            }
+            SlashCommandsEvent::SelectedDynamicCommand(command) => {
+                let data_source = if self.is_cloud_mode_input_v2_composing(ctx) {
+                    self.cloud_mode_composer_slash_command_data_source.as_ref()
+                } else {
+                    Some(&self.slash_command_data_source)
+                };
+                let Some(text) = data_source.and_then(|source| {
+                    source
+                        .as_ref(ctx)
+                        .dynamic_command_selection_text(command, ctx)
+                }) else {
+                    return;
+                };
+                self.editor.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text(&text, ctx);
+                });
+                self.close_slash_commands_menu(ctx);
             }
             SlashCommandsEvent::SelectedSkill { name, reference: _ } => {
                 // Insert /{skill-name} into the buffer
@@ -1387,6 +1419,7 @@ impl Input {
                     ctx,
                 )
             }
+            SlashCommandEntryState::DynamicCommand(_) => false,
             SlashCommandEntryState::SkillCommand(_)
                 if self.is_cloud_mode_input_v2_composing(ctx) =>
             {
@@ -1486,6 +1519,7 @@ impl Input {
                     ctx,
                 )
             }
+            SlashCommandEntryState::DynamicCommand(_) => false,
             SlashCommandEntryState::SkillCommand(_)
                 if self.is_cloud_mode_input_v2_composing(ctx) =>
             {

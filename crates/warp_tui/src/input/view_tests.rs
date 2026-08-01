@@ -2039,7 +2039,8 @@ fn selected_slash_command_id(
 ) -> Option<SlashCommandId> {
     match menu_model.as_ref(ctx).selected_action()? {
         AcceptSlashCommandOrSavedPrompt::SlashCommand { id } => Some(id),
-        AcceptSlashCommandOrSavedPrompt::SavedPrompt { .. }
+        AcceptSlashCommandOrSavedPrompt::DynamicCommand(_)
+        | AcceptSlashCommandOrSavedPrompt::SavedPrompt { .. }
         | AcceptSlashCommandOrSavedPrompt::Skill { .. } => None,
     }
 }

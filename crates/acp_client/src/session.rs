@@ -1,18 +1,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientRequest, ContentBlock, ErrorCode, ExtRequest, Implementation,
-    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
-    PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StopReason, TextContent, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolKind,
+    AgentCapabilities, AvailableCommand, AvailableCommandInput, CancelNotification,
+    ClientCapabilities, ClientRequest, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
+    EnvVariable, ErrorCode, ExtRequest, HttpHeader, ImageContent, Implementation,
+    InitializeRequest, LoadSessionRequest, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+    NewSessionRequest, PermissionOptionKind, PlanEntryPriority, PlanEntryStatus, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResourceLink, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+    TextResourceContents, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, ConnectionTo};
 use futures::FutureExt;
@@ -30,9 +32,17 @@ use crate::event::{
     AcpTurnFailure, AcpUsage,
 };
 use crate::process::{PROCESS_ERROR_CODE, ProcessTransport};
+use crate::protocol::{
+    AcpAgentCapabilities, AcpAvailableCommand, AcpMcpServer, AcpPrompt, AcpPromptBlock,
+    AcpRedactedValue,
+};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 8;
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+const MAX_AVAILABLE_COMMANDS: usize = 128;
+const MAX_COMMAND_NAME_BYTES: usize = 128;
+const MAX_COMMAND_DESCRIPTION_BYTES: usize = 4 * 1024;
+const MAX_COMMAND_INPUT_HINT_BYTES: usize = 1024;
 
 /// Timeout controls for a production ACP conversation session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +75,8 @@ pub struct AcpLaunchConfig {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub additional_directories: Vec<PathBuf>,
+    pub mcp_servers: Vec<AcpMcpServer>,
     pub session_start: AcpSessionStart,
     pub query_authentication_status: bool,
     pub timeouts: AcpTimeouts,
@@ -84,6 +96,8 @@ impl AcpLaunchConfig {
             executable: executable.into(),
             args: Vec::new(),
             cwd: cwd.into(),
+            additional_directories: Vec::new(),
+            mcp_servers: Vec::new(),
             session_start: AcpSessionStart::New,
             query_authentication_status: true,
             timeouts: AcpTimeouts::default(),
@@ -229,7 +243,7 @@ impl AcpTurnEvents {
 }
 
 impl AcpConversationSession {
-    pub fn start(config: AcpLaunchConfig) -> Result<AcpSessionLaunch, AcpError> {
+    pub fn start(mut config: AcpLaunchConfig) -> Result<AcpSessionLaunch, AcpError> {
         let cwd = config
             .cwd
             .canonicalize()
@@ -239,6 +253,9 @@ impl AcpConversationSession {
                 "the ACP working directory is not a directory",
             ));
         }
+        config.additional_directories =
+            normalize_additional_directories(&config.additional_directories, &cwd)?;
+        validate_mcp_servers(&config.mcp_servers)?;
 
         let transport = ProcessTransport::spawn(
             &config.executable,
@@ -321,6 +338,47 @@ impl AcpConversationSession {
     }
 }
 
+fn normalize_additional_directories(
+    directories: &[PathBuf],
+    cwd: &Path,
+) -> Result<Vec<PathBuf>, AcpError> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for directory in directories {
+        if !directory.is_absolute() {
+            return Err(AcpError::invalid_configuration(
+                "ACP additional directories must be absolute",
+            ));
+        }
+        let directory = directory.canonicalize().map_err(|_| {
+            AcpError::invalid_configuration("an ACP additional directory is invalid")
+        })?;
+        if !directory.is_dir() {
+            return Err(AcpError::invalid_configuration(
+                "an ACP additional directory is not a directory",
+            ));
+        }
+        if directory != cwd && seen.insert(directory.clone()) {
+            normalized.push(directory);
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_mcp_servers(servers: &[AcpMcpServer]) -> Result<(), AcpError> {
+    for server in servers {
+        match server {
+            AcpMcpServer::Stdio { command, .. } if !command.is_absolute() => {
+                return Err(AcpError::invalid_configuration(
+                    "ACP stdio MCP server commands must be absolute",
+                ));
+            }
+            AcpMcpServer::Stdio { .. } | AcpMcpServer::Http { .. } | AcpMcpServer::Sse { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 fn select_final_actor_error(
     recorded_error: Option<AcpError>,
     result_error: Option<AcpError>,
@@ -357,6 +415,23 @@ impl AcpSessionHandle {
             .clone()
     }
 
+    /// Returns the normalized capabilities advertised by the agent.
+    pub fn agent_capabilities(&self) -> AcpAgentCapabilities {
+        self.shared
+            .lock()
+            .expect("ACP session state mutex poisoned")
+            .agent_capabilities
+    }
+
+    /// Returns the latest complete available-command snapshot.
+    pub fn available_commands(&self) -> Vec<AcpAvailableCommand> {
+        self.shared
+            .lock()
+            .expect("ACP session state mutex poisoned")
+            .available_commands
+            .clone()
+    }
+
     /// Returns the latest complete session configuration snapshot.
     pub fn config_options(&self) -> Vec<AcpSessionConfigOption> {
         self.shared
@@ -384,7 +459,7 @@ impl AcpSessionHandle {
         response_rx.recv().await.map_err(|_| AcpError::closed())?
     }
 
-    pub async fn prompt(&self, prompt: impl Into<String>) -> Result<AcpTurnEvents, AcpError> {
+    pub async fn prompt(&self, prompt: impl Into<AcpPrompt>) -> Result<AcpTurnEvents, AcpError> {
         let (permissions_tx, permissions_rx) = async_channel::bounded(COMMAND_CHANNEL_CAPACITY);
         let (updates_tx, updates_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
         let (terminal_tx, terminal_rx) = async_channel::bounded(1);
@@ -469,7 +544,7 @@ enum Command {
         response: async_channel::Sender<Result<(), AcpError>>,
     },
     Prompt {
-        prompt: String,
+        prompt: AcpPrompt,
         permissions: async_channel::Sender<SequencedTurnEvent>,
         updates: async_channel::Sender<SequencedTurnEvent>,
         terminal: async_channel::Sender<AcpTurnEvent>,
@@ -500,6 +575,8 @@ struct PendingPermission {
 #[derive(Default)]
 struct SharedState {
     session_id: Option<String>,
+    agent_capabilities: AcpAgentCapabilities,
+    available_commands: Vec<AcpAvailableCommand>,
     config_options: Vec<AcpSessionConfigOption>,
     active: Option<ActiveTurn>,
     next_permission_request_id: u64,
@@ -599,9 +676,14 @@ async fn run_connection(
 ) -> Result<(), AcpError> {
     let initialize = with_timeout(
         connection
-            .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(
-                Implementation::new("warp-acp-client", env!("CARGO_PKG_VERSION")),
-            ))
+            .send_request(
+                InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(ClientCapabilities::default())
+                    .client_info(Implementation::new(
+                        "warp-acp-client",
+                        env!("CARGO_PKG_VERSION"),
+                    )),
+            )
             .block_task(),
         config.timeouts.initialize,
         AcpError::timeout("initialization"),
@@ -618,6 +700,18 @@ async fn run_connection(
         ));
     }
 
+    let agent_capabilities = normalize_agent_capabilities(&initialize.agent_capabilities);
+    shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .agent_capabilities = agent_capabilities;
+    if !config.additional_directories.is_empty() && !agent_capabilities.additional_directories {
+        return Err(AcpError::invalid_configuration(
+            "the ACP adapter does not support additional directories",
+        ));
+    }
+    let mcp_servers = protocol_mcp_servers(&config.mcp_servers, agent_capabilities)?;
+
     if config.query_authentication_status {
         check_authentication(
             connection,
@@ -632,7 +726,11 @@ async fn run_connection(
         AcpSessionStart::New => {
             let response = with_timeout(
                 connection
-                    .send_request(NewSessionRequest::new(cwd))
+                    .send_request(
+                        NewSessionRequest::new(cwd)
+                            .additional_directories(config.additional_directories.clone())
+                            .mcp_servers(mcp_servers.clone()),
+                    )
                     .block_task(),
                 config.timeouts.new_session,
                 AcpError::timeout("session creation"),
@@ -653,7 +751,11 @@ async fn run_connection(
             let session_id: SessionId = session_id.clone().into();
             let response = with_timeout(
                 connection
-                    .send_request(LoadSessionRequest::new(session_id.clone(), cwd))
+                    .send_request(
+                        LoadSessionRequest::new(session_id.clone(), cwd)
+                            .additional_directories(config.additional_directories.clone())
+                            .mcp_servers(mcp_servers.clone()),
+                    )
                     .block_task(),
                 config.timeouts.new_session,
                 AcpError::timeout("session loading"),
@@ -730,6 +832,20 @@ async fn run_connection(
                         continue;
                     }
 
+                    let prompt = {
+                        let state = shared
+                            .lock()
+                            .expect("ACP session state mutex poisoned");
+                        protocol_prompt(prompt, state.agent_capabilities)
+                    };
+                    let prompt = match prompt {
+                        Ok(prompt) => prompt,
+                        Err(error) => {
+                            let _ = accepted.send(Err(error)).await;
+                            continue;
+                        }
+                    };
+
                     {
                         let mut state = shared
                             .lock()
@@ -769,6 +885,126 @@ async fn run_connection(
             }
         }
     }
+}
+
+fn normalize_agent_capabilities(capabilities: &AgentCapabilities) -> AcpAgentCapabilities {
+    AcpAgentCapabilities {
+        load_session: capabilities.load_session,
+        image: capabilities.prompt_capabilities.image,
+        embedded_context: capabilities.prompt_capabilities.embedded_context,
+        additional_directories: capabilities
+            .session_capabilities
+            .additional_directories
+            .is_some(),
+        mcp_http: capabilities.mcp_capabilities.http,
+        mcp_sse: capabilities.mcp_capabilities.sse,
+    }
+}
+
+fn protocol_mcp_servers(
+    servers: &[AcpMcpServer],
+    capabilities: AcpAgentCapabilities,
+) -> Result<Vec<McpServer>, AcpError> {
+    servers
+        .iter()
+        .map(|server| match server {
+            AcpMcpServer::Stdio {
+                name,
+                command,
+                args,
+                env,
+            } => Ok(McpServer::Stdio(
+                McpServerStdio::new(name.clone(), command.clone())
+                    .args(args.clone())
+                    .env(
+                        env.iter()
+                            .map(|variable| {
+                                EnvVariable::new(variable.name.clone(), variable.value.clone())
+                            })
+                            .collect(),
+                    ),
+            )),
+            AcpMcpServer::Http { name, url, headers } => {
+                if !capabilities.mcp_http {
+                    return Err(AcpError::invalid_configuration(
+                        "the ACP adapter does not support HTTP MCP servers",
+                    ));
+                }
+                Ok(McpServer::Http(
+                    McpServerHttp::new(name.clone(), url.clone()).headers(
+                        headers
+                            .iter()
+                            .map(|header| {
+                                HttpHeader::new(header.name.clone(), header.value.clone())
+                            })
+                            .collect(),
+                    ),
+                ))
+            }
+            AcpMcpServer::Sse { name, url, headers } => {
+                if !capabilities.mcp_sse {
+                    return Err(AcpError::invalid_configuration(
+                        "the ACP adapter does not support SSE MCP servers",
+                    ));
+                }
+                Ok(McpServer::Sse(
+                    McpServerSse::new(name.clone(), url.clone()).headers(
+                        headers
+                            .iter()
+                            .map(|header| {
+                                HttpHeader::new(header.name.clone(), header.value.clone())
+                            })
+                            .collect(),
+                    ),
+                ))
+            }
+        })
+        .collect()
+}
+
+fn protocol_prompt(
+    prompt: AcpPrompt,
+    capabilities: AcpAgentCapabilities,
+) -> Result<Vec<ContentBlock>, AcpError> {
+    prompt
+        .blocks
+        .into_iter()
+        .map(|block| match block {
+            AcpPromptBlock::Text(text) => Ok(ContentBlock::Text(TextContent::new(text))),
+            AcpPromptBlock::Image { data, mime_type } => {
+                if !capabilities.image {
+                    return Err(AcpError::invalid_configuration(
+                        "the ACP adapter does not support image prompts",
+                    ));
+                }
+                Ok(ContentBlock::Image(ImageContent::new(data, mime_type)))
+            }
+            AcpPromptBlock::EmbeddedTextResource {
+                text,
+                uri,
+                mime_type,
+            } => {
+                if !capabilities.embedded_context {
+                    return Err(AcpError::invalid_configuration(
+                        "the ACP adapter does not support embedded prompt context",
+                    ));
+                }
+                Ok(ContentBlock::Resource(EmbeddedResource::new(
+                    EmbeddedResourceResource::TextResourceContents(
+                        TextResourceContents::new(text, uri).mime_type(mime_type),
+                    ),
+                )))
+            }
+            AcpPromptBlock::ResourceLink {
+                name,
+                uri,
+                mime_type,
+                size,
+            } => Ok(ContentBlock::ResourceLink(
+                ResourceLink::new(name, uri).mime_type(mime_type).size(size),
+            )),
+        })
+        .collect()
 }
 
 async fn check_authentication(
@@ -910,17 +1146,14 @@ struct ControlReceivers<'a> {
 async fn run_prompt(
     connection: &ConnectionTo<Agent>,
     session_id: agent_client_protocol::schema::v1::SessionId,
-    prompt: String,
+    prompt: Vec<ContentBlock>,
     controls: &ControlReceivers<'_>,
     timeouts: &AcpTimeouts,
     overflow: async_channel::Receiver<()>,
     shared: &Arc<Mutex<SharedState>>,
 ) -> Result<PromptControl, AcpError> {
     let prompt = connection
-        .send_request(PromptRequest::new(
-            session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new(prompt))],
-        ))
+        .send_request(PromptRequest::new(session_id.clone(), prompt))
         .block_task()
         .fuse();
     let timer = async_io::Timer::after(timeouts.prompt).fuse();
@@ -1069,10 +1302,23 @@ fn cancel_pending_permissions(shared: &mut SharedState) {
 async fn route_notification(notification: SessionNotification, shared: &Arc<Mutex<SharedState>>) {
     let mut shared = shared.lock().expect("ACP session state mutex poisoned");
     let notification_session_id = notification.session_id.to_string();
+    let update = match notification.update {
+        SessionUpdate::AvailableCommandsUpdate(update) => {
+            if shared
+                .session_id
+                .as_deref()
+                .is_none_or(|session_id| session_id == notification_session_id.as_str())
+            {
+                shared.available_commands = normalize_available_commands(update.available_commands);
+            }
+            return;
+        }
+        update => update,
+    };
     if shared.session_id.as_deref() != Some(notification_session_id.as_str()) {
         return;
     }
-    let Some(event) = normalize_update(notification.update) else {
+    let Some(event) = normalize_update(update) else {
         return;
     };
     if let AcpTurnEvent::ConfigOptionsUpdated(options) = &event {
@@ -1097,6 +1343,43 @@ async fn route_notification(notification: SessionNotification, shared: &Arc<Mute
     } else {
         shared.next_turn_event_sequence = shared.next_turn_event_sequence.wrapping_add(1);
     }
+}
+
+fn normalize_available_commands(commands: Vec<AvailableCommand>) -> Vec<AcpAvailableCommand> {
+    commands
+        .into_iter()
+        .take(MAX_AVAILABLE_COMMANDS)
+        .filter_map(normalize_available_command)
+        .collect()
+}
+
+fn normalize_available_command(command: AvailableCommand) -> Option<AcpAvailableCommand> {
+    if !valid_command_text(&command.name, MAX_COMMAND_NAME_BYTES, false)
+        || !valid_command_text(&command.description, MAX_COMMAND_DESCRIPTION_BYTES, true)
+    {
+        return None;
+    }
+    let input_hint = match command.input {
+        Some(AvailableCommandInput::Unstructured(input)) => {
+            if !valid_command_text(&input.hint, MAX_COMMAND_INPUT_HINT_BYTES, true) {
+                return None;
+            }
+            Some(input.hint)
+        }
+        None => None,
+        Some(_) => return None,
+    };
+    Some(AcpAvailableCommand {
+        name: command.name,
+        description: command.description,
+        input_hint,
+    })
+}
+
+fn valid_command_text(value: &str, max_bytes: usize, allow_empty: bool) -> bool {
+    (allow_empty || !value.is_empty())
+        && value.len() <= max_bytes
+        && !value.chars().any(char::is_control)
 }
 
 async fn send_terminal(shared: &Arc<Mutex<SharedState>>, event: AcpTurnEvent) {
@@ -1299,6 +1582,12 @@ fn normalize_tool_call(tool_call: ToolCall) -> AcpToolCallUpdate {
                 })
                 .collect(),
         ),
+        raw_input: tool_call.raw_input.map(AcpRedactedValue::new),
+        raw_output: tool_call.raw_output.map(AcpRedactedValue::new),
+        meta: tool_call
+            .meta
+            .map(serde_json::Value::Object)
+            .map(AcpRedactedValue::new),
     }
 }
 
@@ -1318,6 +1607,12 @@ fn normalize_tool_call_update(update: ToolCallUpdate) -> AcpToolCallUpdate {
                 })
                 .collect()
         }),
+        raw_input: update.fields.raw_input.map(AcpRedactedValue::new),
+        raw_output: update.fields.raw_output.map(AcpRedactedValue::new),
+        meta: update
+            .meta
+            .map(serde_json::Value::Object)
+            .map(AcpRedactedValue::new),
     }
 }
 

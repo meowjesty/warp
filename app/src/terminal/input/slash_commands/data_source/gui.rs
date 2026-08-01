@@ -183,7 +183,8 @@ impl GuiSlashCommandDataSource {
                 })
                 .map(|(id, command)| (id, command.clone())),
         );
-        if self.replace_active_commands(commands) {
+        let dynamic_commands = self.dynamic_commands_for_active_conversation(ctx);
+        if self.replace_active_commands(commands, dynamic_commands) {
             ctx.emit(UpdatedActiveCommands);
         }
     }

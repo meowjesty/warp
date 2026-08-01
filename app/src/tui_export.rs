@@ -220,8 +220,8 @@ pub use crate::terminal::input::skills::{
     query_selectable_skills,
 };
 pub use crate::terminal::input::slash_command_model::{
-    DetectedCommand, DetectedSkillCommand, ParsedSlashCommandInput,
-    slash_command_composition_filter,
+    DetectedCommand, DetectedDynamicCommand, DetectedSkillCommand, DynamicSlashCommand,
+    ParsedSlashCommandInput, slash_command_composition_filter,
 };
 pub use crate::terminal::input::slash_commands::{
     AcceptSlashCommandOrSavedPrompt, InlineItem, SlashCommandDataSource, SlashCommandMixer,

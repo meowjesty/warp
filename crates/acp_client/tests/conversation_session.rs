@@ -18,6 +18,8 @@ fn fixture_config(extra_args: &[String]) -> AcpLaunchConfig {
         executable: PathBuf::from(env!("CARGO_BIN_EXE_acp-echo-fixture")),
         args,
         cwd,
+        additional_directories: Vec::new(),
+        mcp_servers: Vec::new(),
         session_start: AcpSessionStart::New,
         query_authentication_status: true,
         timeouts: AcpTimeouts {

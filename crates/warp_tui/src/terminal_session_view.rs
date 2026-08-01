@@ -3971,6 +3971,20 @@ impl TuiTerminalSessionView {
                     ctx,
                 );
             }
+            ParsedSlashCommandInput::DynamicCommand(detected_command) => {
+                if !self
+                    .slash_commands_source
+                    .as_ref(ctx)
+                    .is_active_dynamic_command(&detected_command.command, ctx)
+                {
+                    return;
+                }
+                if self.send_prompt(input.to_owned(), ctx) {
+                    self.input_view.update(ctx, |input_view, ctx| {
+                        input_view.clear(ctx);
+                    });
+                }
+            }
             ParsedSlashCommandInput::SkillCommand(detected_skill) => {
                 self.execute_skill_command(detected_skill.reference, detected_skill.argument, ctx);
             }
@@ -4029,6 +4043,21 @@ impl TuiTerminalSessionView {
                     return;
                 };
                 self.select_tui_slash_command(command, ctx);
+            }
+            AcceptSlashCommandOrSavedPrompt::DynamicCommand(command) => {
+                let Some(text) = self
+                    .slash_commands_source
+                    .as_ref(ctx)
+                    .dynamic_command_selection_text(command, ctx)
+                else {
+                    return;
+                };
+                self.input_view.update(ctx, |input, ctx| {
+                    input.set_text(&text, ctx);
+                });
+                if let Some(input_hint) = &command.input_hint {
+                    self.show_transient_hint(input_hint.clone(), ctx);
+                }
             }
             AcceptSlashCommandOrSavedPrompt::SavedPrompt { id } => {
                 let Some(prompt) = saved_prompt_text_for_id(id, ctx) else {

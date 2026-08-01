@@ -119,7 +119,8 @@ impl Section {
 
     fn for_action(action: &AcceptSlashCommandOrSavedPrompt) -> Self {
         match action {
-            AcceptSlashCommandOrSavedPrompt::SlashCommand { .. } => Self::Commands,
+            AcceptSlashCommandOrSavedPrompt::SlashCommand { .. }
+            | AcceptSlashCommandOrSavedPrompt::DynamicCommand(_) => Self::Commands,
             AcceptSlashCommandOrSavedPrompt::Skill { .. } => Self::Skills,
             AcceptSlashCommandOrSavedPrompt::SavedPrompt { .. } => Self::Prompts,
         }
@@ -262,7 +263,8 @@ impl CloudModeV2SlashCommandView {
             match model.as_ref(ctx).state().clone() {
                 SlashCommandEntryState::None
                 | SlashCommandEntryState::Composing { .. }
-                | SlashCommandEntryState::SlashCommand(_) => {
+                | SlashCommandEntryState::SlashCommand(_)
+                | SlashCommandEntryState::DynamicCommand(_) => {
                     me.run_query_for_current_slash_filter(ctx);
                 }
                 _ => (),
@@ -536,6 +538,9 @@ impl CloudModeV2SlashCommandView {
                     id: *id,
                     cmd_or_ctrl_enter,
                 });
+            }
+            AcceptSlashCommandOrSavedPrompt::DynamicCommand(command) => {
+                ctx.emit(SlashCommandsEvent::SelectedDynamicCommand(command.clone()));
             }
             AcceptSlashCommandOrSavedPrompt::SavedPrompt { id } => {
                 ctx.emit(SlashCommandsEvent::SelectedSavedPrompt { id: *id });

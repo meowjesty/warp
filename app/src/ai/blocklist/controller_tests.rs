@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use chrono::Local;
 use uuid::Uuid;
 use warp_multi_agent_api::response_event;
@@ -19,6 +20,134 @@ use crate::ai::blocklist::{
 };
 use crate::ai::llms::LLMId;
 use crate::test_util::terminal::{add_window_with_terminal, initialize_app_for_terminal_view};
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+fn local_acp_request(
+    query: &str,
+    context: Vec<AIAgentContext>,
+    referenced_attachments: HashMap<String, AIAgentAttachment>,
+) -> RequestInput {
+    RequestInput {
+        conversation_id: AIConversationId::new(),
+        input_messages: HashMap::from([(
+            TaskId::new("local-acp-test".to_owned()),
+            vec![AIAgentInput::UserQuery {
+                query: query.to_owned(),
+                context: context.into(),
+                static_query_type: None,
+                referenced_attachments,
+                user_query_mode: UserQueryMode::Normal,
+                running_command: None,
+                intended_agent: None,
+            }],
+        )]),
+        working_directory: None,
+        model_id: LLMId::from("test-model"),
+        coding_model_id: LLMId::from("test-coding-model"),
+        cli_agent_model_id: LLMId::from("test-cli-agent-model"),
+        computer_use_model_id: LLMId::from("test-computer-use-model"),
+        shared_session_response_initiator: None,
+        request_start_ts: Local::now(),
+        supported_tools_override: None,
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+#[test]
+fn local_acp_prompt_preserves_typed_block_order_and_redacts_debug_payloads() {
+    use acp_client::AcpPromptBlock;
+
+    let image_data = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+    let request = local_acp_request(
+        "use second then first",
+        vec![
+            AIAgentContext::SelectedText("selected text".to_owned()),
+            AIAgentContext::Image(ImageContext {
+                data: image_data.clone(),
+                mime_type: "image/png".to_owned(),
+                file_name: "secret.png".to_owned(),
+                is_figma: false,
+            }),
+        ],
+        HashMap::from([
+            (
+                "first".to_owned(),
+                AIAgentAttachment::PlainText("first attachment".to_owned()),
+            ),
+            (
+                "second".to_owned(),
+                AIAgentAttachment::DocumentContent {
+                    document_id: "document-secret".to_owned(),
+                    content: "second attachment".to_owned(),
+                    source: crate::ai::agent::DocumentContentAttachmentSource::UserAttached,
+                    line_range: None,
+                },
+            ),
+        ]),
+    );
+
+    let prompt = super::local_acp_prompt(&request, std::path::Path::new("/tmp"))
+        .expect("build typed local ACP prompt");
+
+    assert!(
+        matches!(&prompt.blocks[0], AcpPromptBlock::Text(text) if text == "use second then first")
+    );
+    assert!(matches!(&prompt.blocks[1], AcpPromptBlock::Text(text) if text == "selected text"));
+    assert!(matches!(
+        &prompt.blocks[2],
+        AcpPromptBlock::Image { data, mime_type }
+            if data == &image_data && mime_type == "image/png"
+    ));
+    assert!(matches!(
+        &prompt.blocks[3],
+        AcpPromptBlock::EmbeddedTextResource { text, uri, .. }
+            if text == "second attachment" && !uri.contains("document-secret")
+    ));
+    assert!(matches!(&prompt.blocks[4], AcpPromptBlock::Text(text) if text == "first attachment"));
+    let debug = format!("{prompt:?}");
+    assert!(!debug.contains("selected text"));
+    assert!(!debug.contains(&image_data));
+    assert!(!debug.contains("second attachment"));
+}
+
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+#[test]
+fn local_acp_prompt_rejects_drive_objects_and_invalid_images() {
+    let drive_request = local_acp_request(
+        "use drive",
+        Vec::new(),
+        HashMap::from([(
+            "drive".to_owned(),
+            AIAgentAttachment::DriveObject {
+                uid: "must-not-leak".to_owned(),
+                payload: None,
+            },
+        )]),
+    );
+    let error = super::local_acp_prompt(&drive_request, std::path::Path::new("/tmp"))
+        .expect_err("Drive context must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("Warp Drive attachments cannot be sent")
+    );
+    assert!(!error.to_string().contains("must-not-leak"));
+
+    let image_request = local_acp_request(
+        "use image",
+        vec![AIAgentContext::Image(ImageContext {
+            data: base64::engine::general_purpose::STANDARD.encode(b"not a png"),
+            mime_type: "image/png".to_owned(),
+            file_name: "must-not-leak.png".to_owned(),
+            is_figma: false,
+        })],
+        HashMap::new(),
+    );
+    let error = super::local_acp_prompt(&image_request, std::path::Path::new("/tmp"))
+        .expect_err("mismatched image MIME must fail closed");
+    assert!(error.to_string().contains("does not match"));
+    assert!(!error.to_string().contains("must-not-leak"));
+}
 
 fn new_ambient_agent_task_id() -> AmbientAgentTaskId {
     Uuid::new_v4().to_string().parse().unwrap()

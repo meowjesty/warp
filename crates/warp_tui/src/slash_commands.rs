@@ -45,6 +45,10 @@ fn highlighted_prefix_len_for_parsed_input(
         ParsedSlashCommandInput::SlashCommand(detected) => input
             .starts_with(detected.command.name)
             .then(|| detected.command.name.chars().count()),
+        ParsedSlashCommandInput::DynamicCommand(detected) => {
+            let prefix = detected.command.slash_token();
+            input.starts_with(&prefix).then(|| prefix.chars().count())
+        }
         ParsedSlashCommandInput::SkillCommand(detected) => {
             let prefix = format!("/{}", detected.name);
             input.starts_with(&prefix).then(|| prefix.chars().count())
@@ -530,6 +534,18 @@ fn menu_query_for_parsed_input(
                         .unwrap_or(detected_command.command.name)
                         .to_owned(),
                 )
+            }
+        }
+        ParsedSlashCommandInput::DynamicCommand(detected_command) => {
+            if !menu_was_open
+                || should_close_slash_command_menu_for_exact_match(
+                    result_count,
+                    detected_command.argument.is_some(),
+                )
+            {
+                None
+            } else {
+                Some(detected_command.command.name.clone())
             }
         }
         ParsedSlashCommandInput::SkillCommand(detected_skill) => {
