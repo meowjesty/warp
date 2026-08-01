@@ -5,7 +5,10 @@ use std::time::Duration;
 use chrono::{Local, NaiveDateTime};
 use vim::vim::{MotionType, VimMode};
 use warp::settings::{AISettings, TuiStatuslineConfig, TuiStatuslineItem};
-use warp::tui_export::{ConversationUsageTotals, GitRepoModels, GitStatusMetadata, LLMPreferences};
+use warp::tui_export::{
+    AcpSessionConfigOptionCategory, AcpSessionConfigOptionKind, AcpSessionManager, AgentBackend,
+    ConversationUsageTotals, GitRepoModels, GitStatusMetadata, LLMPreferences,
+};
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::SingletonEntity;
 use warpui_core::elements::tui::{
@@ -117,6 +120,7 @@ pub(super) enum FooterSegment {
     ShellMode,
     AutoApproveIndicator(Box<dyn TuiElement>),
     VimIndicator(&'static str),
+    Backend(Box<dyn TuiElement>),
     Model(Box<dyn TuiElement>),
     WorkingDirectory(String),
     GitBranch(String),
@@ -149,6 +153,7 @@ impl FooterSegment {
             (
                 Self::AutoApproveIndicator(_)
                 | Self::VimIndicator(_)
+                | Self::Backend(_)
                 | Self::Model(_)
                 | Self::WorkingDirectory(_)
                 | Self::GitBranch(_)
@@ -162,6 +167,7 @@ impl FooterSegment {
                 | Self::VoiceInput(_),
                 Self::AutoApproveIndicator(_)
                 | Self::VimIndicator(_)
+                | Self::Backend(_)
                 | Self::Model(_)
                 | Self::WorkingDirectory(_)
                 | Self::GitBranch(_)
@@ -214,6 +220,7 @@ pub(super) fn render_status_footer_row(
                 );
             }
             FooterSegment::AutoApproveIndicator(element)
+            | FooterSegment::Backend(element)
             | FooterSegment::Model(element)
             | FooterSegment::CreditUsage(element)
             | FooterSegment::GitBranchStatus(element)
@@ -382,6 +389,48 @@ impl TuiTerminalSessionView {
         None
     }
 
+    fn active_model_label(&self, ctx: &AppContext) -> Option<String> {
+        match self.effective_agent_backend(ctx) {
+            AgentBackend::WarpHosted => Some(
+                LLMPreferences::as_ref(ctx)
+                    .get_active_base_model(ctx, Some(self.terminal_surface_id))
+                    .display_name
+                    .clone(),
+            ),
+            AgentBackend::Acp(_) => {
+                let conversation_id = self
+                    .conversation_selection
+                    .as_ref(ctx)
+                    .selected_conversation_id(ctx)?;
+                if !ctx.has_singleton_model::<AcpSessionManager>() {
+                    return None;
+                }
+                AcpSessionManager::as_ref(ctx)
+                    .config_options(conversation_id)
+                    .iter()
+                    .find(|option| {
+                        option.category.as_ref() == Some(&AcpSessionConfigOptionCategory::Model)
+                    })
+                    .and_then(|option| match &option.kind {
+                        AcpSessionConfigOptionKind::Select {
+                            current_value,
+                            options,
+                        } => Some(
+                            options
+                                .iter()
+                                .find(|choice| choice.value == *current_value)
+                                .map(|choice| choice.name.clone())
+                                .unwrap_or_else(|| current_value.clone()),
+                        ),
+                        AcpSessionConfigOptionKind::Boolean { current_value } => {
+                            Some(if *current_value { "On" } else { "Off" }.to_owned())
+                        }
+                        AcpSessionConfigOptionKind::Unknown => None,
+                    })
+            }
+        }
+    }
+
     /// Builds the configured statusline under the input box. Normal mode uses
     /// the persisted item order and visibility; shell mode always leads with
     /// its mode label and resolves configured shell-relevant metadata. A
@@ -412,6 +461,29 @@ impl TuiTerminalSessionView {
         let mut ordered = Vec::new();
         if shell_mode {
             ordered.push(FooterSegment::ShellMode);
+        } else {
+            let backend_label_hovered = self
+                .backend_label_hover
+                .lock()
+                .is_ok_and(|state| state.is_hovered());
+            let backend_label_style = if backend_label_hovered {
+                builder.primary_text_style()
+            } else {
+                builder.muted_text_style()
+            };
+            ordered.push(FooterSegment::Backend(
+                TuiHoverable::new(
+                    self.backend_label_hover.clone(),
+                    TuiText::new(self.agent_backend_label(ctx))
+                        .with_style(backend_label_style)
+                        .truncate()
+                        .finish(),
+                )
+                .on_click(|event_ctx, _| {
+                    event_ctx.dispatch_typed_action(TuiTerminalSessionAction::ToggleBackendMenu);
+                })
+                .finish(),
+            ));
         }
         for item in config.order.iter().copied() {
             if !config.is_enabled(item) {
@@ -426,35 +498,35 @@ impl TuiTerminalSessionView {
                 TuiStatuslineItem::VimModeIndicator => self
                     .vim_mode_indicator(ctx)
                     .map(FooterSegment::VimIndicator),
-                TuiStatuslineItem::Model => (!shell_mode).then(|| {
-                    let model_name = LLMPreferences::as_ref(ctx)
-                        .get_active_base_model(ctx, Some(self.terminal_surface_id))
-                        .display_name
-                        .clone();
-                    let model_label_hovered = self
-                        .model_label_hover
-                        .lock()
-                        .is_ok_and(|state| state.is_hovered());
-                    let model_label_style = if model_label_hovered {
-                        builder.primary_text_style()
-                    } else {
-                        builder.muted_text_style()
-                    };
-                    FooterSegment::Model(
-                        TuiHoverable::new(
-                            self.model_label_hover.clone(),
-                            TuiText::new(model_name)
-                                .with_style(model_label_style)
-                                .truncate()
-                                .finish(),
+                TuiStatuslineItem::Model => (!shell_mode)
+                    .then(|| self.active_model_label(ctx))
+                    .flatten()
+                    .map(|model_name| {
+                        let model_label_hovered = self
+                            .model_label_hover
+                            .lock()
+                            .is_ok_and(|state| state.is_hovered());
+                        let model_label_style = if model_label_hovered {
+                            builder.primary_text_style()
+                        } else {
+                            builder.muted_text_style()
+                        };
+                        FooterSegment::Model(
+                            TuiHoverable::new(
+                                self.model_label_hover.clone(),
+                                TuiText::new(model_name)
+                                    .with_style(model_label_style)
+                                    .truncate()
+                                    .finish(),
+                            )
+                            .on_click(|event_ctx, _| {
+                                event_ctx.dispatch_typed_action(
+                                    TuiTerminalSessionAction::ToggleModelMenu,
+                                );
+                            })
+                            .finish(),
                         )
-                        .on_click(|event_ctx, _| {
-                            event_ctx
-                                .dispatch_typed_action(TuiTerminalSessionAction::ToggleModelMenu);
-                        })
-                        .finish(),
-                    )
-                }),
+                    }),
                 TuiStatuslineItem::GitHubPullRequest => (!shell_mode)
                     .then_some(self.github_repo.as_ref())
                     .flatten()

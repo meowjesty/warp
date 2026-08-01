@@ -28,8 +28,8 @@ use vim::vim::{MotionType, VimMode, VimModel, VimSubscriber as _};
 use warp::editor::{CodeEditorModel, CodeEditorModelEvent};
 use warp::settings::AppEditorSettings;
 use warp::tui_export::{
-    AcceptSlashCommandOrSavedPrompt, BlocklistAIInputModel, InputType,
-    InputTypeAutoDetectionSource, LLMId, TuiMcpAction, TuiUpArrowHistoryItemKind,
+    AcceptSlashCommandOrSavedPrompt, AgentBackend, BlocklistAIInputModel, InputType,
+    InputTypeAutoDetectionSource, TuiMcpAction, TuiUpArrowHistoryItemKind,
 };
 use warp_editor::model::CoreEditorModel;
 use warpui::SingletonEntity as _;
@@ -60,6 +60,7 @@ use crate::input_suggestions_mode::{TuiInputSuggestionsMode, TuiInputSuggestions
 use crate::keybindings::{
     KEYBOARD_ENHANCEMENT_AVAILABLE_FLAG, PLAN_TOGGLE_AVAILABLE_FLAG, TUI_BINDING_GROUP,
 };
+use crate::model_menu::TuiModelMenuSelection;
 use crate::read_only_menu::TuiReadOnlyMenuKind;
 use crate::terminal_session_view::state::TuiTerminalSessionStateModel;
 use crate::tui_builder::TuiUiBuilder;
@@ -157,7 +158,11 @@ pub enum TuiInputViewEvent {
     /// The user selected a conversation menu item.
     AcceptedConversation(warp::tui_export::AgentConversationEntryId),
     /// The user selected a model menu item.
-    AcceptedModel(LLMId),
+    AcceptedModel(TuiModelMenuSelection),
+    /// The user selected an Agent backend.
+    AcceptedBackend(AgentBackend),
+    /// The user explicitly approved the exact local ACP launch fingerprint.
+    AcceptedAcpLaunch(String),
     /// The user selected an action from the MCP menu.
     AcceptedMcp(TuiMcpAction),
     /// Shift+Up should move focus from the first visual row to the region above.
@@ -487,6 +492,11 @@ impl TuiInputView {
     /// Returns a handle to the backing [`CodeEditorModel`].
     pub fn model(&self) -> &ModelHandle<CodeEditorModel> {
         &self.model
+    }
+
+    /// Opens the static Agent backend selector without changing the input draft.
+    pub(crate) fn open_backend_selector(&self, ctx: &mut ViewContext<Self>) {
+        self.open_inline_menu(TuiInputSuggestionsMode::BackendSelector, ctx);
     }
 
     /// Whether the input buffer is empty.
@@ -1315,6 +1325,12 @@ impl TuiInputView {
             }
             TuiInlineMenuAccepted::Model(id) => {
                 ctx.emit(TuiInputViewEvent::AcceptedModel(id));
+            }
+            TuiInlineMenuAccepted::Backend(backend) => {
+                ctx.emit(TuiInputViewEvent::AcceptedBackend(backend));
+            }
+            TuiInlineMenuAccepted::AcpLaunchConfirmed(fingerprint) => {
+                ctx.emit(TuiInputViewEvent::AcceptedAcpLaunch(fingerprint));
             }
             TuiInlineMenuAccepted::Mcp(action) => {
                 ctx.emit(TuiInputViewEvent::AcceptedMcp(action));

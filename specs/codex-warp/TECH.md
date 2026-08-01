@@ -1078,6 +1078,68 @@ Exit criteria:
 - render-to-lines tests cover selection, streaming, permission, failure, and completion states
 - real TUI rendering remains usable on light and dark themes
 
+#### Phase 6 result (2026-07-31)
+
+**Status:** implementation complete. The deterministic TUI and ACP suites cover the Phase 6
+interaction states. A real OSS TUI binary rendered the logged-out Codex launch-confirmation frame
+in a PTY; the full `./script/run-tui` wrapper remained in its additional resource/schema build when
+the bounded verification window expired, so a complete live Codex permission round trip remains a
+manual follow-up rather than a claimed automated result.
+
+**Backend selection and account boundary**
+
+- Exported only the shared backend identity, availability, ACP configuration, permission, and
+  executable-readiness contracts through `app/src/tui_export.rs`; `warp_tui` does not depend on the
+  ACP transport crate directly.
+- Added a retained `BackendSelector` inline menu with `Codex (local ACP)` and `Warp Agent` rows.
+  The active conversation's immutable backend wins over the next-conversation selection, changing
+  backend starts a new conversation, unsupported local launch is disabled, and the input draft is
+  preserved while the menu opens or closes.
+- Selecting hosted Agent while logged out explicitly begins the existing TUI Warp device-login
+  flow and defers conversation replacement until login succeeds. Selecting or starting Codex never
+  begins Warp login. Login failure or cancellation retains the current conversation and reports a
+  transient TUI error.
+
+**Launch confirmation and configuration**
+
+- Added a TUI-native launch confirmation that displays the exact executable, every ordered argument,
+  resolved readiness, `npm install -g @agentclientprotocol/codex-acp` guidance when missing, and
+  explicit `codex login` guidance. Only a ready executable exposes the `Launch Codex` action.
+  Confirmation persists the exact device-local fingerprint; changed settings invalidate it and the
+  controller remains the authoritative launch boundary. Prompt text is not cleared until approval
+  and successful dispatch.
+- Made `/model` and the footer model control backend-aware. Hosted conversations retain the existing
+  `LLMPreferences` behavior. ACP conversations expose only negotiated `Model` and `ThoughtLevel`
+  select/boolean options and send exact advertised IDs and values through `AcpSessionManager`.
+  Unknown and safety-related categories/kinds remain preserved but are not guessed into controls;
+  before negotiation the menu states that Codex settings become available after the first prompt.
+
+**Semantic TUI presentation**
+
+- Added a mandatory, retained, clickable `Codex`/`Warp Agent` footer segment and an Agent-backend row
+  to `/status` without changing the persisted statusline schema. ACP conversations show a negotiated
+  ACP model label only when one exists instead of displaying an unrelated hosted `LLMId`.
+- Reused the shared normalized history renderer for ACP text, reasoning, deterministic plan/tool
+  markdown, completion, cancellation, and safe failures. ACP permission cards use the shared option
+  selector and theme-derived semantic styles for pending, allowed, denied, cancelled, unsupported,
+  success, attention, muted, and error states; no ANSI colors are hard-coded.
+
+**Validation**
+
+- All focused backend-menu, backend-footer, backend-aware model, launch-confirmation, permission,
+  streaming reasoning, completion, and failure render tests pass with three build jobs and three test
+  threads. The full `warp_tui` suite reaches 916/920 under three test threads; the four remaining
+  `/handoff` tests depend on process-global feature-flag overrides and pass individually, indicating
+  existing parallel test isolation rather than a Phase 6 behavior failure.
+- All 37 `acp_client` tests pass. `warp_tui` passes Clippy with `-D warnings --no-deps`; dependency
+  linting is blocked by the pre-existing `large_enum_variant` warning in
+  `crates/cloud_object_models/src/server_cloud_object.rs`. `./script/format` and editor diagnostics
+  pass.
+- The built `warp-tui-oss` binary rendered `Confirm Codex launch` with the exact `codex-acp`
+  executable in a real PTY without displaying or opening Warp device authorization. `tmux` was not
+  installed, and the bounded `./script/run-tui` attempt timed out during its separate bundled-resource
+  settings-schema build before a second frame could be captured.
+
 ### Phase 7 — Advanced ACP capabilities
 
 Add independently, with capability checks and tests:

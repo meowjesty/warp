@@ -470,7 +470,9 @@ impl TuiAIBlock {
             ctx.subscribe_to_model(
                 &AcpSessionManager::handle(ctx),
                 |me, _, event: &AcpSessionManagerEvent, ctx| {
-                    let AcpSessionManagerEvent::PermissionChanged(permission_id) = event;
+                    let AcpSessionManagerEvent::PermissionChanged(permission_id) = event else {
+                        return;
+                    };
                     let applies = AcpSessionManager::as_ref(ctx)
                         .permission(*permission_id)
                         .is_some_and(|permission| permission.conversation_id == me.conversation_id);

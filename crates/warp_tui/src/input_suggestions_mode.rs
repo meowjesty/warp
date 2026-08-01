@@ -16,6 +16,8 @@ pub(crate) enum TuiInputSuggestionsMode {
     ApiKeys,
     ConversationMenu,
     ModelSelector,
+    BackendSelector,
+    AcpLaunchConfirmation,
     SkillMenu,
     Mcp,
     PromptAndCommandHistory,
@@ -36,6 +38,8 @@ impl TuiInputSuggestionsMode {
             | Self::ApiKeys
             | Self::ConversationMenu
             | Self::ModelSelector
+            | Self::BackendSelector
+            | Self::AcpLaunchConfirmation
             | Self::SkillMenu
             | Self::Mcp
             | Self::PromptAndCommandHistory
@@ -92,6 +96,8 @@ impl TuiInputSuggestionsModeModel {
             | TuiInputSuggestionsMode::ApiKeys
             | TuiInputSuggestionsMode::ConversationMenu
             | TuiInputSuggestionsMode::ModelSelector
+            | TuiInputSuggestionsMode::BackendSelector
+            | TuiInputSuggestionsMode::AcpLaunchConfirmation
             | TuiInputSuggestionsMode::SkillMenu
             | TuiInputSuggestionsMode::Mcp
             | TuiInputSuggestionsMode::PromptAndCommandHistory

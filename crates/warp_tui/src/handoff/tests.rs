@@ -1,7 +1,8 @@
 use warp::settings::AISettings;
 use warp::tui_export::{
-    ImageContext, ParsedSlashCommandInput, PendingAttachment, SlashCommandDataSource as _,
-    register_tui_session_view_test_singletons, slash_commands,
+    AgentBackend, AgentBackendSelectionModel, ImageContext, ParsedSlashCommandInput,
+    PendingAttachment, SlashCommandDataSource as _, register_tui_session_view_test_singletons,
+    slash_commands,
 };
 use warp_core::features::FeatureFlag;
 use warp_core::settings::Setting as _;
@@ -29,6 +30,10 @@ struct Fixture {
 
 fn fixture(app: &mut App) -> Fixture {
     register_tui_session_view_test_singletons(app);
+    app.add_singleton_model(AgentBackendSelectionModel::new);
+    AgentBackendSelectionModel::handle(app).update(app, |selection, ctx| {
+        selection.set_selected(AgentBackend::WarpHosted, ctx);
+    });
     add_test_semantic_selection(app);
     app.update(TuiAutoupdater::register);
     app.update(crate::keybindings::init);
@@ -45,6 +50,10 @@ fn fixture(app: &mut App) -> Fixture {
     let orchestration = app.update(TuiOrchestrationModel::register);
     app.update(|ctx| TuiSessions::wire_orchestration(&sessions, &orchestration, ctx));
     let (view, manager) = add_test_terminal_session(app, window_id);
+    view.read(app, |view, ctx| {
+        assert_eq!(view.effective_agent_backend(ctx), AgentBackend::WarpHosted);
+        assert!(!view.acp_launch_confirmation.as_ref(ctx).is_open(ctx));
+    });
     app.update(|ctx| {
         TuiSessions::register_session(&sessions, view.clone(), manager, true, ctx);
     });

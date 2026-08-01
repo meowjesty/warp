@@ -17,9 +17,10 @@ use warp::settings::{
 use warp::terminal::model::ansi::{Handler, InputBufferValue, Mode};
 use warp::tui_export::{
     AIAgentActionId, AIAgentExchangeId, AIAgentTodo, AIAgentTodoList,
-    AIConversationAutoexecuteMode, AIConversationId, AgentViewEntryOrigin, BlockPadding,
-    BlocklistAIHistoryEvent, BlocklistAIHistoryModel, ConversationStatus, ConversationUsageTotals,
-    Harness, InputTypeAutoDetectionSource, LLMPreferences, LinkedWorkflowData,
+    AIConversationAutoexecuteMode, AIConversationId, AcpAgentConfig, AgentBackend,
+    AgentBackendSelectionModel, AgentViewEntryOrigin, BlockPadding, BlocklistAIHistoryEvent,
+    BlocklistAIHistoryModel, ConversationStatus, ConversationUsageTotals, Harness,
+    InputTypeAutoDetectionSource, LLMPreferences, LinkedWorkflowData,
     LongRunningCommandControlState, PtyIntent, PtyIntentEvent, SizeInfo, SizeUpdate,
     SlashCommandDataSource as _, SlashCommandKind, TaskId, TranscriptScope, TuiMcpAction,
     TuiMcpServerId, TuiUpArrowHistoryItemKind, UserTakeOverReason, WarpConfig,
@@ -686,6 +687,32 @@ fn empty_configurable_footer_has_zero_height() {
 }
 
 #[test]
+fn backend_footer_is_mandatory_and_uses_the_next_conversation_selection() {
+    App::test((), |mut app| async move {
+        let fixture = focus_test_fixture(&mut app);
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+        let (view, _) = add_focus_test_session(&mut app, &fixture, true);
+        set_enabled_statusline_items(&mut app, Vec::new());
+
+        assert_eq!(
+            render_footer(&mut app, &view, 80).to_lines(),
+            vec!["Warp Agent".to_owned()]
+        );
+
+        view.update(&mut app, |view, ctx| {
+            AgentBackendSelectionModel::handle(ctx).update(ctx, |selection, ctx| {
+                selection.set_selected(AgentBackend::Acp(AcpAgentConfig::codex().id), ctx);
+            });
+            assert!(view.start_new_conversation(None, ctx));
+        });
+        assert_eq!(
+            render_footer(&mut app, &view, 80).to_lines(),
+            vec!["Codex".to_owned()]
+        );
+    });
+}
+
+#[test]
 fn enabled_auto_approve_indicator_is_always_visible_with_state_aware_color() {
     App::test((), |mut app| async move {
         let fixture = focus_test_fixture(&mut app);
@@ -712,9 +739,9 @@ fn enabled_auto_approve_indicator_is_always_visible_with_state_aware_color() {
         });
 
         let disabled = render_footer(&mut app, &view, 80);
-        assert_eq!(disabled.to_lines(), vec!["▶▶".to_owned()]);
+        assert_eq!(disabled.to_lines(), vec!["Warp Agent | ▶▶".to_owned()]);
         assert_eq!(
-            disabled[(0, 0)].fg,
+            disabled[(13, 0)].fg,
             app.read(|ctx| {
                 TuiUiBuilder::from_app(ctx)
                     .muted_text_style()
@@ -729,9 +756,9 @@ fn enabled_auto_approve_indicator_is_always_visible_with_state_aware_color() {
             });
         });
         let enabled = render_footer(&mut app, &view, 80);
-        assert_eq!(enabled.to_lines(), vec!["▶▶".to_owned()]);
+        assert_eq!(enabled.to_lines(), vec!["Warp Agent | ▶▶".to_owned()]);
         assert_eq!(
-            enabled[(0, 0)].fg,
+            enabled[(13, 0)].fg,
             app.read(|ctx| {
                 TuiUiBuilder::from_app(ctx)
                     .success_glyph_style()
@@ -1421,6 +1448,132 @@ fn toggle_model_menu_action_opens_and_closes_the_inline_model_menu() {
     });
 }
 #[test]
+fn toggle_backend_menu_action_opens_and_closes_without_changing_the_draft() {
+    App::test((), |mut app| async move {
+        let fixture = focus_test_fixture(&mut app);
+        let (view, _) = add_focus_test_session(&mut app, &fixture, true);
+        view.update(&mut app, |view, ctx| {
+            view.input_view.update(ctx, |input, ctx| {
+                input.set_text("keep this draft", ctx);
+            });
+            view.handle_action(&TuiTerminalSessionAction::ToggleBackendMenu, ctx);
+        });
+        view.read(&app, |view, ctx| {
+            assert!(view.backend_menu.as_ref(ctx).is_open(ctx));
+        });
+        assert_eq!(app.read(|ctx| input_text(&view, ctx)), "keep this draft");
+        view.update(&mut app, |view, ctx| {
+            view.handle_action(&TuiTerminalSessionAction::ToggleBackendMenu, ctx);
+        });
+        view.read(&app, |view, ctx| {
+            assert!(!view.backend_menu.as_ref(ctx).is_open(ctx));
+        });
+        assert_eq!(app.read(|ctx| input_text(&view, ctx)), "keep this draft");
+    });
+}
+
+#[test]
+fn backend_acceptance_is_a_noop_for_the_active_backend_and_defers_unapproved_acp() {
+    App::test((), |mut app| async move {
+        let fixture = focus_test_fixture(&mut app);
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+        let (view, _) = add_focus_test_session(&mut app, &fixture, true);
+        let original_conversation_id = view.read(&app, |view, ctx| {
+            view.conversation_selection
+                .as_ref(ctx)
+                .selected_conversation_id(ctx)
+                .expect("eager conversation")
+        });
+        view.update(&mut app, |view, ctx| {
+            view.input_view
+                .update(ctx, |input, ctx| input.set_text("preserve draft", ctx));
+            view.handle_accepted_backend(&AgentBackend::WarpHosted, ctx);
+        });
+        assert_eq!(
+            view.read(&app, |view, ctx| {
+                view.conversation_selection
+                    .as_ref(ctx)
+                    .selected_conversation_id(ctx)
+            }),
+            Some(original_conversation_id)
+        );
+        assert_eq!(app.read(|ctx| input_text(&view, ctx)), "preserve draft");
+
+        app.update(|ctx| {
+            let mut launch = AISettings::as_ref(ctx)
+                .codex_acp_launch_config
+                .value()
+                .clone();
+            launch.executable = std::path::PathBuf::from("/definitely/missing/codex-acp");
+            AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                settings
+                    .codex_acp_launch_config
+                    .set_value(launch, ctx)
+                    .expect("launch setting should persist");
+            });
+        });
+        view.update(&mut app, |view, ctx| {
+            view.handle_accepted_backend(&AgentBackend::Acp(AcpAgentConfig::codex().id), ctx);
+        });
+        view.read(&app, |view, ctx| {
+            assert_eq!(
+                view.conversation_selection
+                    .as_ref(ctx)
+                    .selected_conversation_id(ctx),
+                Some(original_conversation_id)
+            );
+            assert_eq!(
+                AgentBackendSelectionModel::as_ref(ctx).selected(),
+                AgentBackend::WarpHosted
+            );
+            assert!(view.pending_acp_backend_selection.is_some());
+            assert!(view.acp_launch_confirmation.as_ref(ctx).is_open(ctx));
+        });
+        assert_eq!(app.read(|ctx| input_text(&view, ctx)), "preserve draft");
+
+        view.update(&mut app, |view, ctx| {
+            view.acp_launch_confirmation
+                .update(ctx, |confirmation, ctx| confirmation.dismiss(ctx));
+        });
+        view.read(&app, |view, _| {
+            assert!(view.pending_acp_backend_selection.is_none());
+        });
+    });
+}
+
+#[test]
+fn new_conversation_prompt_is_retained_when_acp_confirmation_blocks_dispatch() {
+    App::test((), |mut app| async move {
+        let fixture = focus_test_fixture(&mut app);
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+        let (view, _) = add_focus_test_session(&mut app, &fixture, true);
+        view.update(&mut app, |view, ctx| {
+            let mut launch = AISettings::as_ref(ctx)
+                .codex_acp_launch_config
+                .value()
+                .clone();
+            launch.executable = std::path::PathBuf::from("/definitely/missing/codex-acp");
+            AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                settings
+                    .codex_acp_launch_config
+                    .set_value(launch, ctx)
+                    .expect("launch setting should persist");
+            });
+            AgentBackendSelectionModel::handle(ctx).update(ctx, |selection, ctx| {
+                selection.set_selected(AgentBackend::Acp(AcpAgentConfig::codex().id), ctx);
+            });
+            assert!(view.start_new_conversation(None, ctx));
+            assert!(view.start_new_conversation(Some(&"explain this".to_owned()), ctx));
+        });
+
+        assert_eq!(app.read(|ctx| input_text(&view, ctx)), "explain this");
+        view.read(&app, |view, ctx| {
+            assert!(view.acp_launch_confirmation.as_ref(ctx).is_open(ctx));
+        });
+    });
+}
+
+#[test]
 fn todo_menu_renders_active_list_and_toggles_through_shared_suggestions_mode() {
     App::test((), |mut app| async move {
         let fixture = focus_test_fixture(&mut app);
@@ -1434,7 +1587,10 @@ fn todo_menu_renders_active_list_and_toggles_through_shared_suggestions_mode() {
             ConversationStatus::InProgress,
         );
 
-        assert_eq!(render_footer_lines(&mut app, &view, 80), vec!["❒ 1/3"]);
+        assert_eq!(
+            render_footer_lines(&mut app, &view, 80),
+            vec!["Warp Agent | ❒ 1/3"]
+        );
         view.update(&mut app, |view, ctx| {
             view.handle_action(&TuiTerminalSessionAction::ToggleTodoMenu, ctx);
         });
@@ -1492,7 +1648,10 @@ fn finished_todo_list_remains_visible_and_openable() {
             ConversationStatus::Success,
         );
 
-        assert_eq!(render_footer_lines(&mut app, &view, 80), vec!["✓ 1/1"]);
+        assert_eq!(
+            render_footer_lines(&mut app, &view, 80),
+            vec!["Warp Agent | ✓ 1/1"]
+        );
         view.update(&mut app, |view, ctx| {
             view.handle_action(&TuiTerminalSessionAction::ToggleTodoMenu, ctx);
         });
@@ -2684,6 +2843,14 @@ fn status_slash_command_opens_dedicated_status_menu_via_shared_structure() {
             rendered.contains("Working directory"),
             "Working directory row:\n{rendered}"
         );
+        assert!(
+            rendered.contains("Agent backend"),
+            "Agent backend row:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Warp Agent"),
+            "Backend value:\n{rendered}"
+        );
         assert!(rendered.contains("Org"), "Org row:\n{rendered}");
         assert!(rendered.contains("Email"), "Email row:\n{rendered}");
 
@@ -3795,7 +3962,7 @@ fn configured_voice_item_renders_idle_listening_and_transcribing_states() {
         }));
 
         let idle_footer = render_footer(&mut app, &view, 80);
-        assert_eq!(idle_footer.to_lines(), vec!["◉ Voice"]);
+        assert_eq!(idle_footer.to_lines(), vec!["Warp Agent | ◉ Voice"]);
 
         view.update(&mut app, |view, ctx| {
             let voice_input = view.input_view.as_ref(ctx).voice_input_model().clone();
@@ -3804,9 +3971,9 @@ fn configured_voice_item_renders_idle_listening_and_transcribing_states() {
             });
         });
         let listening_footer = render_footer(&mut app, &view, 80);
-        assert_eq!(listening_footer.to_lines(), vec!["◉ Voice"]);
+        assert_eq!(listening_footer.to_lines(), vec!["Warp Agent | ◉ Voice"]);
         assert_eq!(
-            listening_footer[(0, 0)].fg,
+            listening_footer[(13, 0)].fg,
             app.read(|ctx| {
                 TuiUiBuilder::from_app(ctx)
                     .success_glyph_style()
@@ -3822,9 +3989,12 @@ fn configured_voice_item_renders_idle_listening_and_transcribing_states() {
             });
         });
         let transcribing_footer = render_footer(&mut app, &view, 80);
-        assert_eq!(transcribing_footer.to_lines(), vec!["… Transcribing"]);
         assert_eq!(
-            transcribing_footer[(0, 0)].fg,
+            transcribing_footer.to_lines(),
+            vec!["Warp Agent | … Transcribing"]
+        );
+        assert_eq!(
+            transcribing_footer[(13, 0)].fg,
             app.read(|ctx| {
                 TuiUiBuilder::from_app(ctx)
                     .voice_input_status_style()
@@ -3845,7 +4015,10 @@ fn configured_voice_item_renders_idle_listening_and_transcribing_states() {
                     .expect("voice setting should persist");
             });
         });
-        assert!(render_footer(&mut app, &view, 80).to_lines().is_empty());
+        assert_eq!(
+            render_footer(&mut app, &view, 80).to_lines(),
+            vec!["Warp Agent"]
+        );
     });
 }
 
@@ -3855,7 +4028,7 @@ fn voice_click_is_interactive_only_within_the_segment_bounds() {
         let fixture = focus_test_fixture(&mut app);
         let (view, _) = add_focus_test_session(&mut app, &fixture, true);
         set_enabled_statusline_items(&mut app, vec![TuiStatuslineItem::VoiceInput]);
-        let (mut element, scene, buffer) = render_retained_session(&app, &view, 20, 20);
+        let (mut element, scene, buffer) = render_retained_session(&app, &view, 40, 20);
         let (voice_col, voice_row) = footer_label_position(&buffer, "◉ Voice");
         let inside = (voice_col + 1, voice_row);
         let outside = (voice_col + 7, voice_row);
@@ -5293,6 +5466,10 @@ fn handoff_is_available_at_zero_state() {
         let _oz_handoff = FeatureFlag::OzHandoff.override_enabled(true);
         let _local_cloud = FeatureFlag::HandoffLocalCloud.override_enabled(true);
         let fixture = focus_test_fixture(&mut app);
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+        AgentBackendSelectionModel::handle(&app).update(&mut app, |selection, ctx| {
+            selection.set_selected(AgentBackend::WarpHosted, ctx);
+        });
         let (view, _) = add_focus_test_session(&mut app, &fixture, true);
         view.read(&app, |view, ctx| {
             let active_names: Vec<&str> = view

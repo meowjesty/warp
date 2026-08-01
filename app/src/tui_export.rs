@@ -8,6 +8,13 @@ pub use ::ai::agent::{
     AskUserQuestionAction, AskUserQuestionEffect, AskUserQuestionPhase, AskUserQuestionSession,
     QuestionDraft,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use acp_client::{AcpExecutableReadiness, executable_readiness};
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+pub use acp_client::{
+    AcpSessionConfigOption, AcpSessionConfigOptionCategory, AcpSessionConfigOptionKind,
+    AcpSessionConfigSelectOption, AcpSessionConfigValue,
+};
 pub use ai::agent::action::{RunAgentsAgentRunConfig, RunAgentsExecutionMode, RunAgentsRequest};
 pub use ai::agent::orchestration_config::{OrchestrationConfig, OrchestrationConfigStatus};
 pub use repo_metadata::repositories::RepoDetectionSource;
@@ -57,6 +64,10 @@ pub use crate::ai::backend::local_acp::{
     AcpBackendPermissionId, AcpBackendPermissionOption, AcpBackendPermissionOptionId,
     AcpBackendPermissionOptionKind, AcpBackendPermissionSnapshot, AcpBackendPermissionState,
     AcpSessionManager, AcpSessionManagerEvent,
+};
+pub use crate::ai::backend::{
+    AcpAgentConfig, AcpAgentId, AgentBackend, AgentBackendAvailability, AgentBackendSelectionEvent,
+    AgentBackendSelectionModel, BackendUnavailableReason, PersistedAgentBackendIdentity,
 };
 pub use crate::ai::blocklist::agent_view::{
     AgentViewController, AgentViewDisplayMode, AgentViewEntryOrigin, EnterAgentViewError,

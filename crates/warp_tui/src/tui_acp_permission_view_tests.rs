@@ -106,6 +106,65 @@ fn pending_permission_card_renders_exact_adapter_options_and_controls() {
     });
 }
 
+#[test]
+fn resolved_permission_states_render_semantic_allowed_denied_and_cancelled_rows() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(|_| Appearance::mock());
+        let (mut snapshot, _, _) = permission_snapshot();
+        let selector = app.update(|ctx| {
+            let (window_id, _) = ctx.add_tui_window(
+                AddWindowOptions {
+                    window_style: WindowStyle::NotStealFocus,
+                    ..Default::default()
+                },
+                |_| TestHostView,
+            );
+            ctx.add_typed_action_tui_view(window_id, TuiOptionSelector::new)
+        });
+        let view = TuiAcpPermissionView {
+            permission_id: snapshot.id,
+            selector,
+            option_ids: Default::default(),
+        };
+
+        app.read(|ctx| {
+            let cases = [
+                (
+                    AcpBackendPermissionState::Allowed {
+                        option_name: "Allow once".to_owned(),
+                    },
+                    "✓ Run fixture — Allow once",
+                ),
+                (
+                    AcpBackendPermissionState::Denied {
+                        option_name: "Deny once".to_owned(),
+                    },
+                    "× Run fixture — Deny once",
+                ),
+                (
+                    AcpBackendPermissionState::Cancelled,
+                    "○ Run fixture — cancelled",
+                ),
+            ];
+            for (state, expected) in cases {
+                snapshot.state = state;
+                let lines = TuiPresenter::new()
+                    .present_element(
+                        view.render_resolved(&snapshot, ctx),
+                        TuiRect::new(0, 0, 60, 1),
+                        ctx,
+                    )
+                    .buffer
+                    .to_lines()
+                    .into_iter()
+                    .map(|line| line.trim_end().to_owned())
+                    .collect::<Vec<_>>();
+                assert_eq!(lines, vec![expected.to_owned()]);
+            }
+        });
+    });
+}
+
 fn permission_snapshot() -> (
     AcpBackendPermissionSnapshot,
     AcpBackendPermissionOptionId,

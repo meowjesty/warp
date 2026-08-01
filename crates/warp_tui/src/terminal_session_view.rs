@@ -18,33 +18,37 @@ use warp::settings::{
 use warp::tui_export::{
     AIAgentActionId, AIAgentActionResultType, AIAgentContext, AIAgentExchangeId,
     AIAgentPtyWriteMode, AIConversation, AIConversationAutoexecuteMode, AIConversationId,
-    AcceptSlashCommandOrSavedPrompt, ActiveSession, ActiveSessionEvent, AfterBlockCompletedEvent,
-    AgentConversationEntryId, AgentConversationListEntryState, AgentConversationsModel,
-    AgentInteractionMetadata, AgentViewEntryOrigin, Appearance, BlockId, BlockType,
+    AcceptSlashCommandOrSavedPrompt, AcpAgentConfig, AcpExecutableReadiness, AcpSessionManager,
+    ActiveSession, ActiveSessionEvent, AfterBlockCompletedEvent, AgentBackend,
+    AgentBackendAvailability, AgentBackendSelectionModel, AgentConversationEntryId,
+    AgentConversationListEntryState, AgentConversationsModel, AgentInteractionMetadata,
+    AgentViewEntryOrigin, Appearance, BackendUnavailableReason, BlockId, BlockType,
     BlocklistAIActionEvent, BlocklistAIActionModel, BlocklistAIContextModel, BlocklistAIController,
     BlocklistAIHistoryEvent, BlocklistAIHistoryModel, BlocklistAIInputModel,
     BlocklistOrchestrationTelemetryEvent, CLISubagentController, CLISubagentEvent,
     CLISubagentTarget, COMMAND_REGISTRY, CancellationReason, ChangelogModel, ChangelogRequestType,
     CloudConversationData, CommandExecutionSource, ConversationFileExport, ConversationSelection,
     ConversationSelectionHandle, ExecuteCommandEvent, GetRelevantFilesController, GitHubRepoModel,
-    GitRepoStatusModel, LLMId, LLMPreferences, LLMPreferencesEvent,
+    GitRepoStatusModel, LLMPreferences, LLMPreferencesEvent,
     LOCAL_SKILLS_REMOTE_EXECUTION_ERROR_MESSAGE, LinkedWorkflowData, ModelEvent,
-    ParsedSlashCommandInput, PersistenceWriter, PillBarActionKind, PillBarInteractionEvent,
-    PillBarPillKind, PillSwitchOutcome, PtyIntent, PtyIntentEvent, QueuedQueryEvent,
-    QueuedQueryModel, RepoDetectionSessionType, RepoDetectionSource, ServerConversationToken,
-    SessionSettings, Sessions, ShellCommandExecutorEvent, SizeInfo, SizeUpdate, SkillReference,
-    SlashCommandDataSource as _, SlashCommandKind, SlashCommandSelectionBehavior,
-    StartAgentExecutorEvent, StartAgentRequest, StaticCommand, TelemetryEvent, TerminalColorList,
-    TerminalColors, TerminalModel, TerminalSurface, TerminalSurfaceInit, TranscriptScope,
-    TuiMcpAction, TuiMcpManager, TuiSlashCommandDataSource, TuiSlashCommandDataSourceArgs,
-    TuiUpArrowHistoryItemKind, TuiUserInfoManager, TuiUserInfoManagerEvent, TuiZeroStateDataSource,
-    UserTakeOverReason, WAKEUP_THROTTLE_PERIOD, WarpConfig, WarpConfigUpdateEvent,
-    block_context_from_terminal_model, build_slash_command_mixer, detect_possible_git_repo,
+    ParsedSlashCommandInput, PersistedAgentBackendIdentity, PersistenceWriter, PillBarActionKind,
+    PillBarInteractionEvent, PillBarPillKind, PillSwitchOutcome, PtyIntent, PtyIntentEvent,
+    QueuedQueryEvent, QueuedQueryModel, RepoDetectionSessionType, RepoDetectionSource,
+    ServerConversationToken, SessionSettings, Sessions, ShellCommandExecutorEvent, SizeInfo,
+    SizeUpdate, SkillReference, SlashCommandDataSource as _, SlashCommandKind,
+    SlashCommandSelectionBehavior, StartAgentExecutorEvent, StartAgentRequest, StaticCommand,
+    TelemetryEvent, TerminalColorList, TerminalColors, TerminalModel, TerminalSurface,
+    TerminalSurfaceInit, TranscriptScope, TuiMcpAction, TuiMcpManager, TuiSlashCommandDataSource,
+    TuiSlashCommandDataSourceArgs, TuiUpArrowHistoryItemKind, TuiUserInfoManager,
+    TuiUserInfoManagerEvent, TuiZeroStateDataSource, UserTakeOverReason, WAKEUP_THROTTLE_PERIOD,
+    WarpConfig, WarpConfigUpdateEvent, block_context_from_terminal_model,
+    build_slash_command_mixer, detect_possible_git_repo, executable_readiness,
     export_conversation_markdown, log_out_tui, maybe_build_ai_query_upsert_event,
     prepare_conversation_block_restoration, record_autodetection_toggle_from_slash_command,
     record_saved_prompt_accepted, record_static_slash_command_accepted, saved_prompt_text_for_id,
     slash_command_selection_behavior, slash_commands, throttle,
 };
+use warp::{TuiLoginEvent, TuiLoginModel, TuiLoginPhase, begin_tui_warp_login};
 use warp_core::channel::{Channel, ChannelState};
 use warp_core::features::FeatureFlag;
 use warp_core::settings::Setting;
@@ -75,6 +79,7 @@ use crate::attachment_bar::{
     FOCUS_ATTACHMENTS_BINDING_NAME, TuiAttachmentBar, TuiAttachmentBarEvent, TuiAttachmentModel,
     TuiAttachmentPasteDisposition,
 };
+use crate::backend_menu::{TuiBackendMenuEvent, TuiBackendMenuModel};
 use crate::cli_agent_osc_event_publisher::{
     CliAgentOscEventPublisher, host_supports_cli_agent_notifications,
 };
@@ -98,7 +103,7 @@ use crate::keybindings::{
 };
 use crate::link::TuiLink;
 use crate::mcp_menu::{TuiMcpMenuEvent, TuiMcpMenuModel};
-use crate::model_menu::{TuiModelMenuEvent, TuiModelMenuModel};
+use crate::model_menu::{TuiModelMenuEvent, TuiModelMenuModel, TuiModelMenuSelection};
 use crate::orchestration_block::TuiOrchestrationBlock;
 use crate::orchestration_model::{TuiOrchestrationModel, TuiOrchestrationSnapshot};
 use crate::orchestration_tab_bar::{
@@ -129,6 +134,9 @@ use crate::terminal_use::{
 };
 use crate::transcript_view::{TuiTranscriptView, TuiTranscriptViewEvent};
 use crate::transient_hint::TransientHint;
+use crate::tui_acp_launch_confirmation::{
+    TuiAcpLaunchConfirmationEvent, TuiAcpLaunchConfirmationModel,
+};
 use crate::tui_acp_permission_view::TuiAcpPermissionView;
 use crate::tui_ask_question_view::TuiAskQuestionView;
 use crate::tui_builder::TuiUiBuilder;
@@ -312,6 +320,17 @@ const SWITCH_LOADING_HINT: &str = "Another conversation is already loading.";
 const SWITCH_UNAVAILABLE_HINT: &str = "That conversation is no longer available.";
 const LOADING_CONVERSATION_HINT: &str = "Loading conversation…";
 const MODEL_PERSISTENCE_FAILED_HINT: &str = "Could not save the selected model.";
+const ACP_CONFIG_UPDATE_FAILED_HINT: &str = "Could not update the selected Codex setting.";
+const ACP_LAUNCH_APPROVAL_FAILED_HINT: &str = "Could not save Codex launch approval.";
+const ACP_LAUNCH_CONFIG_CHANGED_HINT: &str =
+    "Codex launch settings changed; review the current command before continuing.";
+const ACP_EXECUTABLE_NOT_READY_HINT: &str =
+    "The reviewed Codex executable is no longer ready; check the launch details.";
+const ACP_LAUNCH_APPROVED_HINT: &str = "Codex launch approved; press Enter to send your prompt.";
+const BACKEND_UNAVAILABLE_HINT: &str = "That Agent backend is unavailable on this platform.";
+const HOSTED_LOGIN_FAILED_HINT: &str = "Warp sign in failed; keeping the current Agent backend.";
+const HOSTED_LOGIN_CANCELLED_HINT: &str =
+    "Warp sign in was cancelled; keeping the current Agent backend.";
 const THEME_INVALID_ARGUMENT_HINT: &str = "Theme must be auto, light, or dark.";
 
 /// Footer label shown while the input is in `!` shell mode. The how-to-exit
@@ -566,6 +585,8 @@ pub(crate) enum TuiTerminalSessionAction {
     ToggleResponseSummaryVisibility,
     /// Toggle the selected conversation's active TODO list above the input.
     ToggleTodoMenu,
+    /// Click on the footer's Agent-backend label: toggles the backend picker.
+    ToggleBackendMenu,
     /// Click on the footer's active-model label: toggles the inline model
     /// picker (the same menu `/model` surfaces).
     ToggleModelMenu,
@@ -628,6 +649,8 @@ pub(crate) struct TuiTerminalSessionView {
     session_state: ModelHandle<TuiTerminalSessionStateModel>,
     api_keys_menu: ModelHandle<TuiApiKeysMenuModel>,
     conversation_menu: ModelHandle<TuiConversationMenuModel>,
+    backend_menu: ModelHandle<TuiBackendMenuModel>,
+    acp_launch_confirmation: ModelHandle<TuiAcpLaunchConfirmationModel>,
     model_menu: ModelHandle<TuiModelMenuModel>,
     skills_menu: ModelHandle<TuiSkillMenuModel>,
     mcp_menu: ModelHandle<TuiMcpMenuModel>,
@@ -660,6 +683,8 @@ pub(crate) struct TuiTerminalSessionView {
     /// `/cost`. A later response has a new exchange ID and starts visible,
     /// matching the GUI's per-last-block state.
     hidden_response_summary_exchange_ids: HashSet<AIAgentExchangeId>,
+    /// Hover state for the footer's mandatory Agent-backend label.
+    backend_label_hover: MouseStateHandle,
     /// Hover state for the footer's clickable active-model label, owned here
     /// (not created inline during render) so it survives element-tree rebuilds
     /// — the same `MouseStateHandle` pattern as [`UsageToggle`].
@@ -693,6 +718,8 @@ pub(crate) struct TuiTerminalSessionView {
     warping_auto_approve_mouse: MouseStateHandle,
     conversation_restore_state: ConversationRestoreState,
     next_restore_request_id: u64,
+    pending_backend_selection: Option<AgentBackend>,
+    pending_acp_backend_selection: Option<AgentBackend>,
     exit_summary: TuiExitSummaryHandle,
     handoff: Option<ViewHandle<TuiHandoffBlock>>,
     statusline_config_view: Option<ViewHandle<TuiStatuslineConfigView>>,
@@ -788,6 +815,14 @@ pub(crate) fn init(app: &mut AppContext) {
         .with_context_predicate(view_context.clone())
         .with_group(TUI_BINDING_GROUP)
         .with_key_binding("ctrl-shift-I"),
+        EditableBinding::new(
+            "tui:agent:toggle_backend_menu",
+            "Choose the Agent backend for a new conversation",
+            TuiTerminalSessionAction::ToggleBackendMenu,
+        )
+        .with_context_predicate(view_context.clone())
+        .with_group(TUI_BINDING_GROUP)
+        .with_key_binding("ctrl-shift-B"),
         EditableBinding::new(
             PLAN_TOGGLE_BINDING_NAME,
             "Toggle the latest plan",
@@ -1589,8 +1624,25 @@ impl TuiTerminalSessionView {
                 );
             }
         });
+        let backend_menu = ctx.add_model(|ctx| {
+            TuiBackendMenuModel::new(suggestions_mode.clone(), terminal_surface_id, ctx)
+        });
+        ctx.subscribe_to_model(&backend_menu, |_, _, _: &TuiBackendMenuEvent, ctx| {
+            ctx.notify();
+        });
+        let acp_launch_confirmation =
+            ctx.add_model(|ctx| TuiAcpLaunchConfirmationModel::new(suggestions_mode.clone(), ctx));
+        ctx.subscribe_to_model(
+            &acp_launch_confirmation,
+            |_, _, _: &TuiAcpLaunchConfirmationEvent, ctx| ctx.notify(),
+        );
         let model_menu = ctx.add_model(|ctx| {
-            TuiModelMenuModel::new(input_editor_model.clone(), suggestions_mode.clone(), ctx)
+            TuiModelMenuModel::new(
+                input_editor_model.clone(),
+                suggestions_mode.clone(),
+                terminal_surface_id,
+                ctx,
+            )
         });
         ctx.subscribe_to_model(&model_menu, |_, _, _: &TuiModelMenuEvent, ctx| {
             ctx.notify();
@@ -1681,6 +1733,8 @@ impl TuiTerminalSessionView {
             TuiInlineMenu::new(slash_commands.clone()),
             TuiInlineMenu::new(api_keys_menu.clone()),
             TuiInlineMenu::new(conversation_menu.clone()),
+            TuiInlineMenu::new(backend_menu.clone()),
+            TuiInlineMenu::new(acp_launch_confirmation.clone()),
             TuiInlineMenu::new(model_menu.clone()),
             TuiInlineMenu::new(skills_menu.clone()),
             TuiInlineMenu::new(mcp_menu.clone()),
@@ -1782,8 +1836,14 @@ impl TuiTerminalSessionView {
             TuiInputViewEvent::AcceptedConversation(entry_id) => {
                 view.handle_accepted_conversation(*entry_id, ctx);
             }
-            TuiInputViewEvent::AcceptedModel(id) => {
-                view.handle_accepted_model(id, ctx);
+            TuiInputViewEvent::AcceptedModel(selection) => {
+                view.handle_accepted_model(selection, ctx);
+            }
+            TuiInputViewEvent::AcceptedBackend(backend) => {
+                view.handle_accepted_backend(backend, ctx);
+            }
+            TuiInputViewEvent::AcceptedAcpLaunch(fingerprint) => {
+                view.handle_accepted_acp_launch(fingerprint, ctx);
             }
             TuiInputViewEvent::AcceptedMcp(action) => {
                 view.handle_accepted_mcp_action(*action, ctx);
@@ -1807,6 +1867,11 @@ impl TuiTerminalSessionView {
             // sufficient to update the parent's element tree.
             TuiInputViewEvent::VimModeChanged => ctx.notify(),
         });
+        if ctx.has_singleton_model::<TuiLoginModel>() {
+            ctx.subscribe_to_model(&TuiLoginModel::handle(ctx), |view, _, event, ctx| {
+                view.handle_tui_login_event(event, ctx);
+            });
+        }
         ctx.subscribe_to_view(&orchestration_tab_bar, |view, _, event, ctx| match event {
             TuiTabBarEvent::SelectTab(conversation_id) => {
                 view.switch_to_orchestration_tab(
@@ -1843,6 +1908,11 @@ impl TuiTerminalSessionView {
                 .unwrap_or_default();
             view.read_only_menu_viewport
                 .scroll_to_rows_from_top(scroll_top);
+            if event.mode != TuiInputSuggestionsMode::AcpLaunchConfirmation
+                && !view.acp_launch_confirmation.as_ref(ctx).is_open(ctx)
+            {
+                view.pending_acp_backend_selection = None;
+            }
             ctx.notify();
         });
         ctx.subscribe_to_model(&TuiVoiceSettings::handle(ctx), |_, _, _, ctx| {
@@ -1955,6 +2025,7 @@ impl TuiTerminalSessionView {
             if matches!(event, AISettingsChangedEvent::TuiStatusline { .. }) {
                 view.update_github_status_subscription(ctx);
             }
+            view.open_acp_launch_confirmation_if_needed(ctx);
         });
         ctx.subscribe_to_model(&LLMPreferences::handle(ctx), |_, _, event, ctx| {
             if matches!(
@@ -2058,6 +2129,8 @@ impl TuiTerminalSessionView {
             session_state,
             api_keys_menu,
             conversation_menu,
+            backend_menu,
+            acp_launch_confirmation,
             model_menu,
             skills_menu,
             mcp_menu,
@@ -2078,6 +2151,7 @@ impl TuiTerminalSessionView {
             exit_confirmation: ExitConfirmation::default(),
             usage_toggle: UsageToggle::default(),
             hidden_response_summary_exchange_ids: HashSet::new(),
+            backend_label_hover: MouseStateHandle::default(),
             model_label_hover: MouseStateHandle::default(),
             todo_list_mouse: MouseStateHandle::default(),
             voice_input_mouse: MouseStateHandle::default(),
@@ -2097,6 +2171,8 @@ impl TuiTerminalSessionView {
             warping_auto_approve_mouse: MouseStateHandle::default(),
             conversation_restore_state: ConversationRestoreState::Idle,
             next_restore_request_id: 0,
+            pending_backend_selection: None,
+            pending_acp_backend_selection: None,
             exit_summary,
             handoff: None,
             statusline_config_view: None,
@@ -2111,6 +2187,7 @@ impl TuiTerminalSessionView {
         if let Some(error) = initial_settings_file_error {
             view.show_settings_file_error(&error, ctx);
         }
+        view.open_acp_launch_confirmation_if_needed(ctx);
         view
     }
 
@@ -2624,6 +2701,7 @@ impl TuiTerminalSessionView {
             version,
             session: session_name,
             conversation_id: format_status_conversation_id(conversation_id),
+            backend: self.agent_backend_label(ctx).to_owned(),
             working_directory: cwd.unwrap_or_else(|| STATUS_UNAVAILABLE.to_owned()),
             org,
             email,
@@ -3549,6 +3627,34 @@ impl TuiTerminalSessionView {
         .then(|| render_response_summary(duration, block_credits, ctx))
     }
 
+    fn toggle_backend_menu(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.backend_menu.as_ref(ctx).is_open(ctx) {
+            self.backend_menu.update(ctx, |menu, ctx| menu.dismiss(ctx));
+        } else {
+            self.input_view
+                .update(ctx, |input, ctx| input.open_backend_selector(ctx));
+        }
+    }
+
+    fn effective_agent_backend(&self, ctx: &AppContext) -> AgentBackend {
+        BlocklistAIHistoryModel::as_ref(ctx)
+            .active_conversation(self.terminal_surface_id)
+            .map(|conversation| match conversation.backend_identity() {
+                PersistedAgentBackendIdentity::WarpHosted => AgentBackend::WarpHosted,
+                PersistedAgentBackendIdentity::Acp { agent_id, .. } => {
+                    AgentBackend::Acp(agent_id.clone())
+                }
+            })
+            .unwrap_or_else(|| AgentBackendSelectionModel::selected_or_default(ctx))
+    }
+
+    fn agent_backend_label(&self, ctx: &AppContext) -> &'static str {
+        match self.effective_agent_backend(ctx) {
+            AgentBackend::WarpHosted => "Warp Agent",
+            AgentBackend::Acp(_) => "Codex",
+        }
+    }
+
     /// Toggles the inline model picker from the footer's active-model label —
     /// the same menu `/model` surfaces. The model's existing open/dismiss paths
     /// preserve active-menu arbitration, input cleanup, and selection handling.
@@ -3697,7 +3803,10 @@ impl TuiTerminalSessionView {
     }
 
     /// Sends a prompt to the TUI session's eagerly selected conversation.
-    fn send_prompt(&mut self, prompt: String, ctx: &mut ViewContext<Self>) {
+    fn send_prompt(&mut self, prompt: String, ctx: &mut ViewContext<Self>) -> bool {
+        if !self.ensure_acp_launch_is_approved(ctx) {
+            return false;
+        }
         let active_long_running_block_id = {
             let terminal_model = self.terminal_model.lock();
             let active_block = terminal_model.block_list().active_block();
@@ -3711,7 +3820,7 @@ impl TuiTerminalSessionView {
             .selected_conversation_id(ctx)
         else {
             report_error!("TUI prompt submitted without an eagerly selected conversation");
-            return;
+            return false;
         };
         let dispatched = self.ai_controller.update(ctx, |controller, ctx| {
             controller.send_user_query_in_conversation(prompt.clone(), conversation_id, None, ctx)
@@ -3729,6 +3838,7 @@ impl TuiTerminalSessionView {
         if dispatched {
             self.emit_input_buffer_submitted_telemetry(ctx);
         }
+        dispatched
     }
 
     /// Wraps the rendered session tree in the hold-to-talk modifier handler.
@@ -3866,11 +3976,14 @@ impl TuiTerminalSessionView {
             }
             ParsedSlashCommandInput::None | ParsedSlashCommandInput::Composing { .. } => {
                 let prompt = raw_prompt_if_not_blank(input);
-                self.input_view.update(ctx, |input_view, ctx| {
-                    input_view.clear(ctx);
-                });
-                if let Some(prompt) = prompt {
-                    self.send_prompt(prompt.to_owned(), ctx);
+                let should_clear = match prompt {
+                    Some(prompt) => self.send_prompt(prompt.to_owned(), ctx),
+                    None => true,
+                };
+                if should_clear {
+                    self.input_view.update(ctx, |input_view, ctx| {
+                        input_view.clear(ctx);
+                    });
                 }
             }
         }
@@ -3997,17 +4110,259 @@ impl TuiTerminalSessionView {
         self.restore_conversation(target, TuiConversationRestoreOrigin::ConversationList, ctx);
     }
 
-    fn handle_accepted_model(&mut self, id: &LLMId, ctx: &mut ViewContext<Self>) {
-        let terminal_view_id = ctx.view_id();
-        let persisted = LLMPreferences::handle(ctx).update(ctx, |preferences, ctx| {
-            preferences.update_active_profile_base_model(id, Some(terminal_view_id), ctx)
-        });
-        if !persisted {
-            self.show_transient_hint(MODEL_PERSISTENCE_FAILED_HINT.to_owned(), ctx);
+    fn handle_accepted_model(
+        &mut self,
+        selection: &TuiModelMenuSelection,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let updated = match selection {
+            TuiModelMenuSelection::Hosted(id) => {
+                let terminal_view_id = ctx.view_id();
+                LLMPreferences::handle(ctx).update(ctx, |preferences, ctx| {
+                    preferences.update_active_profile_base_model(id, Some(terminal_view_id), ctx)
+                })
+            }
+            TuiModelMenuSelection::Acp {
+                conversation_id,
+                config_id,
+                value,
+            } => AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                manager.set_config_option(*conversation_id, config_id.clone(), value.clone(), ctx)
+            }),
+        };
+        if !updated {
+            let hint = match selection {
+                TuiModelMenuSelection::Hosted(_) => MODEL_PERSISTENCE_FAILED_HINT,
+                TuiModelMenuSelection::Acp { .. } => ACP_CONFIG_UPDATE_FAILED_HINT,
+            };
+            self.show_transient_hint(hint.to_owned(), ctx);
             return;
         }
         self.model_menu.update(ctx, |menu, ctx| menu.dismiss(ctx));
     }
+
+    fn handle_accepted_backend(&mut self, backend: &AgentBackend, ctx: &mut ViewContext<Self>) {
+        self.backend_menu.update(ctx, |menu, ctx| menu.dismiss(ctx));
+        if *backend == self.effective_agent_backend(ctx) {
+            return;
+        }
+        match backend.availability(ctx) {
+            AgentBackendAvailability::LocalAvailable => {
+                let Some(config) = self.acp_launch_config_for_backend(backend, ctx) else {
+                    self.show_transient_hint(BACKEND_UNAVAILABLE_HINT.to_owned(), ctx);
+                    return;
+                };
+                if self.acp_launch_is_approved(&config, ctx) {
+                    self.apply_backend_selection(backend.clone(), ctx);
+                } else {
+                    self.pending_acp_backend_selection = Some(backend.clone());
+                    self.acp_launch_confirmation
+                        .update(ctx, |confirmation, ctx| confirmation.open(&config, ctx));
+                }
+            }
+            AgentBackendAvailability::HostedAvailable => {
+                self.apply_backend_selection(backend.clone(), ctx);
+            }
+            AgentBackendAvailability::RequiresWarpLogin => {
+                self.pending_backend_selection = Some(backend.clone());
+                begin_tui_warp_login(ctx);
+            }
+            AgentBackendAvailability::Unavailable(
+                BackendUnavailableReason::LocalProcessesUnsupported,
+            ) => {
+                self.show_transient_hint(BACKEND_UNAVAILABLE_HINT.to_owned(), ctx);
+            }
+        }
+    }
+
+    fn apply_backend_selection(
+        &mut self,
+        backend: AgentBackend,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        let previous_backend = AgentBackendSelectionModel::as_ref(ctx).selected();
+        let draft = self
+            .input_view
+            .as_ref(ctx)
+            .model()
+            .as_ref(ctx)
+            .content()
+            .as_ref(ctx)
+            .text()
+            .into_string();
+        AgentBackendSelectionModel::handle(ctx).update(ctx, |selection, ctx| {
+            selection.set_selected(backend, ctx);
+        });
+        if !self.start_new_conversation(None, ctx) {
+            AgentBackendSelectionModel::handle(ctx).update(ctx, |selection, ctx| {
+                selection.set_selected(previous_backend, ctx);
+            });
+            return false;
+        }
+        if !draft.is_empty() {
+            self.input_view
+                .update(ctx, |input, ctx| input.set_text(&draft, ctx));
+        }
+        true
+    }
+
+    fn acp_launch_config_for_backend(
+        &self,
+        backend: &AgentBackend,
+        ctx: &AppContext,
+    ) -> Option<AcpAgentConfig> {
+        let AgentBackend::Acp(agent_id) = backend else {
+            return None;
+        };
+        AcpAgentConfig::configured_with_launch_settings(
+            agent_id,
+            AISettings::as_ref(ctx).codex_acp_launch_config.value(),
+        )
+    }
+
+    fn selected_acp_launch_config(&self, ctx: &AppContext) -> Option<AcpAgentConfig> {
+        let active_backend = BlocklistAIHistoryModel::as_ref(ctx)
+            .active_conversation(self.terminal_surface_id)
+            .map(|conversation| conversation.backend_identity().clone());
+        let agent_id = match active_backend {
+            Some(PersistedAgentBackendIdentity::Acp { agent_id, .. }) => agent_id,
+            Some(PersistedAgentBackendIdentity::WarpHosted) => return None,
+            None => {
+                if !ctx.has_singleton_model::<AgentBackendSelectionModel>() {
+                    return None;
+                }
+                match AgentBackendSelectionModel::as_ref(ctx).selected() {
+                    AgentBackend::Acp(agent_id) => agent_id,
+                    AgentBackend::WarpHosted => return None,
+                }
+            }
+        };
+        self.acp_launch_config_for_backend(&AgentBackend::Acp(agent_id), ctx)
+    }
+
+    fn acp_launch_is_approved(&self, config: &AcpAgentConfig, ctx: &AppContext) -> bool {
+        let fingerprint = config.launch_fingerprint();
+        let fingerprint_matches = AISettings::as_ref(ctx)
+            .confirmed_codex_acp_launch_config_hash
+            .value()
+            .as_deref()
+            == Some(fingerprint.as_str());
+        fingerprint_matches
+            && matches!(
+                executable_readiness(&config.executable),
+                AcpExecutableReadiness::Ready { .. }
+            )
+    }
+
+    fn open_acp_launch_confirmation_if_needed(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let Some(config) = self.selected_acp_launch_config(ctx) else {
+            return false;
+        };
+        if self.acp_launch_is_approved(&config, ctx) {
+            return false;
+        }
+        self.acp_launch_confirmation
+            .update(ctx, |confirmation, ctx| confirmation.open(&config, ctx))
+    }
+
+    fn ensure_acp_launch_is_approved(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let Some(config) = self.selected_acp_launch_config(ctx) else {
+            return true;
+        };
+        if self.acp_launch_is_approved(&config, ctx) {
+            return true;
+        }
+        self.acp_launch_confirmation
+            .update(ctx, |confirmation, ctx| confirmation.open(&config, ctx));
+        false
+    }
+
+    fn handle_accepted_acp_launch(&mut self, fingerprint: &str, ctx: &mut ViewContext<Self>) {
+        let config = self
+            .pending_acp_backend_selection
+            .as_ref()
+            .and_then(|backend| self.acp_launch_config_for_backend(backend, ctx))
+            .or_else(|| self.selected_acp_launch_config(ctx));
+        let Some(config) = config else {
+            self.acp_launch_confirmation
+                .update(ctx, |confirmation, ctx| confirmation.dismiss(ctx));
+            return;
+        };
+        if config.launch_fingerprint() != fingerprint {
+            let pending_backend = self.pending_acp_backend_selection.take();
+            self.acp_launch_confirmation
+                .update(ctx, |confirmation, ctx| confirmation.dismiss(ctx));
+            self.show_transient_hint(ACP_LAUNCH_CONFIG_CHANGED_HINT.to_owned(), ctx);
+            if let Some(backend) = pending_backend {
+                self.pending_acp_backend_selection = Some(backend);
+                self.acp_launch_confirmation
+                    .update(ctx, |confirmation, ctx| confirmation.open(&config, ctx));
+            } else {
+                self.open_acp_launch_confirmation_if_needed(ctx);
+            }
+            return;
+        }
+        if !matches!(
+            executable_readiness(&config.executable),
+            AcpExecutableReadiness::Ready { .. }
+        ) {
+            let pending_backend = self.pending_acp_backend_selection.take();
+            self.acp_launch_confirmation
+                .update(ctx, |confirmation, ctx| confirmation.dismiss(ctx));
+            self.pending_acp_backend_selection = pending_backend;
+            self.show_transient_hint(ACP_EXECUTABLE_NOT_READY_HINT.to_owned(), ctx);
+            self.acp_launch_confirmation
+                .update(ctx, |confirmation, ctx| confirmation.open(&config, ctx));
+            return;
+        }
+        let result = AISettings::handle(ctx).update(ctx, |settings, ctx| {
+            settings
+                .confirmed_codex_acp_launch_config_hash
+                .set_value(Some(fingerprint.to_owned()), ctx)
+        });
+        match result {
+            Ok(()) => {
+                let pending_backend = self.pending_acp_backend_selection.take();
+                self.acp_launch_confirmation
+                    .update(ctx, |confirmation, ctx| confirmation.dismiss(ctx));
+                let backend_applied = pending_backend
+                    .map(|backend| self.apply_backend_selection(backend, ctx))
+                    .unwrap_or(true);
+                if backend_applied {
+                    self.show_success_hint(ACP_LAUNCH_APPROVED_HINT.to_owned(), ctx);
+                }
+            }
+            Err(error) => {
+                report_error!("failed to persist Codex ACP launch approval: {error:#}");
+                self.show_transient_hint(ACP_LAUNCH_APPROVAL_FAILED_HINT.to_owned(), ctx);
+            }
+        }
+    }
+
+    fn handle_tui_login_event(&mut self, event: &TuiLoginEvent, ctx: &mut ViewContext<Self>) {
+        match event {
+            TuiLoginEvent::LoggedIn => {
+                if let Some(backend) = self.pending_backend_selection.take() {
+                    self.apply_backend_selection(backend, ctx);
+                }
+            }
+            TuiLoginEvent::LoggedOut => {
+                if self.pending_backend_selection.take().is_some() {
+                    self.show_transient_hint(HOSTED_LOGIN_CANCELLED_HINT.to_owned(), ctx);
+                }
+            }
+            TuiLoginEvent::PhaseChanged => {
+                if matches!(
+                    TuiLoginModel::as_ref(ctx).phase(),
+                    TuiLoginPhase::Failed { .. }
+                ) && self.pending_backend_selection.take().is_some()
+                {
+                    self.show_transient_hint(HOSTED_LOGIN_FAILED_HINT.to_owned(), ctx);
+                }
+            }
+        }
+    }
+
     fn handle_accepted_mcp_action(&mut self, action: TuiMcpAction, ctx: &mut ViewContext<Self>) {
         TuiMcpManager::handle(ctx).update(ctx, |model, ctx| {
             model.apply_action(action, ctx);
@@ -4115,13 +4470,17 @@ impl TuiTerminalSessionView {
         self.conversation_selection.update(ctx, |selection, ctx| {
             selection.select_new_conversation(AgentViewEntryOrigin::Tui, ctx);
         });
-        if let Some(prompt) = prompt
+        let prompt = prompt
             .map(|argument| argument.trim())
-            .filter(|argument| !argument.is_empty())
-        {
-            self.send_prompt(prompt.to_owned(), ctx);
-        }
-        self.input_view.update(ctx, |input, ctx| input.clear(ctx));
+            .filter(|argument| !argument.is_empty());
+        let should_clear = prompt.is_none_or(|prompt| self.send_prompt(prompt.to_owned(), ctx));
+        self.input_view.update(ctx, |input, ctx| {
+            if should_clear {
+                input.clear(ctx);
+            } else if let Some(prompt) = prompt {
+                input.set_text(prompt, ctx);
+            }
+        });
         true
     }
 
@@ -5126,6 +5485,7 @@ impl TypedActionView for TuiTerminalSessionView {
                 self.toggle_response_summary_visibility(ctx)
             }
             TuiTerminalSessionAction::ToggleTodoMenu => self.toggle_todo_menu(ctx),
+            TuiTerminalSessionAction::ToggleBackendMenu => self.toggle_backend_menu(ctx),
             TuiTerminalSessionAction::ToggleModelMenu => self.toggle_model_menu(ctx),
             TuiTerminalSessionAction::ToggleAutoApprove { show_feedback } => {
                 self.toggle_auto_approve(*show_feedback, ctx)

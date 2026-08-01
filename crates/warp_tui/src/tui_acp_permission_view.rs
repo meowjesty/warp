@@ -58,7 +58,9 @@ impl TuiAcpPermissionView {
         });
         let manager = AcpSessionManager::handle(ctx);
         ctx.subscribe_to_model(&manager, |view, _, event, ctx| {
-            let AcpSessionManagerEvent::PermissionChanged(permission_id) = event;
+            let AcpSessionManagerEvent::PermissionChanged(permission_id) = event else {
+                return;
+            };
             if *permission_id == view.permission_id {
                 ctx.emit(TuiAcpPermissionViewEvent::BlockingStateChanged);
                 ctx.emit(TuiAcpPermissionViewEvent::LayoutChanged);
