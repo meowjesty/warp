@@ -72,7 +72,7 @@ use crate::ai::backend::local_acp::{
 };
 use crate::ai::backend::{AgentBackend, AgentBackendAvailability, PersistedAgentBackendIdentity};
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
-use crate::ai::backend::{AgentBackendEvent, AgentBackendFinishReason};
+use crate::ai::backend::{AgentBackendEvent, AgentBackendFinishReason, LocalAcpTelemetryEvent};
 use crate::ai::document::ai_document_model::{
     AIDocumentId, AIDocumentModel, AIDocumentUserEditStatus,
 };
@@ -3004,6 +3004,7 @@ impl BlocklistAIController {
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
         let prompt = local_acp_prompt(&request_input, &working_directory)?;
+        let resumed = matches!(session_start, AcpSessionStart::Load(_));
         let launch_config =
             approved_local_acp_launch_config(working_directory, &agent_id, session_start, ctx)?;
         let model_id = request_input.model_id.clone();
@@ -3056,6 +3057,7 @@ impl BlocklistAIController {
             },
             ctx,
         );
+        send_telemetry_from_ctx!(LocalAcpTelemetryEvent::TurnStarted { resumed }, ctx);
 
         if !is_queued_prompt {
             let pending_document_id = self.context_model.as_ref(ctx).pending_document_id();

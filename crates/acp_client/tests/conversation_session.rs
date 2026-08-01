@@ -646,6 +646,137 @@ async fn update_queue_overflow_fails_only_after_child_reaping() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_reaps_the_entire_adapter_process_group() {
+    let temp_dir = tempfile::tempdir().expect("create process-tree PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let descendant_pid_file = temp_dir.path().join("descendant.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+        "--descendant-pid-file".to_owned(),
+        descendant_pid_file.to_string_lossy().into_owned(),
+    ];
+    let session = AcpConversationSession::launch(fixture_config(&args))
+        .await
+        .expect("launch fixture actor with descendant");
+    let pid = read_pid(&pid_file);
+    let descendant_pid = wait_for_pid(&descendant_pid_file).await;
+
+    session.shutdown().await.expect("shut down fixture actor");
+
+    assert_process_reaped(pid).await;
+    assert_process_reaped(descendant_pid).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_the_last_session_handle_reaps_the_process_group() {
+    let temp_dir = tempfile::tempdir().expect("create process-tree PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let descendant_pid_file = temp_dir.path().join("descendant.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+        "--descendant-pid-file".to_owned(),
+        descendant_pid_file.to_string_lossy().into_owned(),
+    ];
+    let session = AcpConversationSession::launch(fixture_config(&args))
+        .await
+        .expect("launch fixture actor with descendant");
+    let pid = read_pid(&pid_file);
+    let descendant_pid = wait_for_pid(&descendant_pid_file).await;
+
+    drop(session);
+
+    assert_process_reaped(pid).await;
+    assert_process_reaped(descendant_pid).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn adapter_crashes_are_redacted_and_reaped_before_failure_delivery() {
+    for behavior in ["malformed-on-prompt", "eof-on-prompt"] {
+        let temp_dir = tempfile::tempdir().expect("create adapter crash PID directory");
+        let pid_file = temp_dir.path().join("fixture.pid");
+        let args = vec![
+            "--pid-file".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            "--emit-sensitive-stderr".to_owned(),
+        ];
+        let mut config = fixture_config(&args);
+        config.args[1] = behavior.to_owned();
+        let session = AcpConversationSession::launch(config)
+            .await
+            .expect("launch crashing fixture actor");
+        let pid = read_pid(&pid_file);
+        let events = collect_turn(
+            session
+                .prompt("prompt-secret")
+                .await
+                .expect("send prompt to crashing fixture"),
+        )
+        .await;
+
+        let Some(AcpTurnEvent::Failed(failure)) = events.last() else {
+            panic!("adapter crash should produce a terminal failure");
+        };
+        for forbidden in [
+            "fixture-secret",
+            "prompt-secret",
+            "/home/alice/private",
+            "session-secret",
+        ] {
+            assert!(!failure.message.contains(forbidden));
+        }
+        assert!(
+            !process_exists(pid),
+            "adapter failure was delivered before the child was reaped"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prompt_timeout_is_bounded_redacted_and_eventually_reaps_the_adapter() {
+    let temp_dir = tempfile::tempdir().expect("create timeout PID directory");
+    let pid_file = temp_dir.path().join("fixture.pid");
+    let args = vec![
+        "--pid-file".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+        "--emit-sensitive-stderr".to_owned(),
+    ];
+    let mut config = fixture_config(&args);
+    config.args[1] = "hang-on-prompt".to_owned();
+    config.timeouts.prompt = Duration::from_millis(100);
+    let session = AcpConversationSession::launch(config)
+        .await
+        .expect("launch nonresponsive fixture actor");
+    let pid = read_pid(&pid_file);
+    let events = collect_turn(
+        session
+            .prompt("prompt-secret")
+            .await
+            .expect("send prompt to nonresponsive fixture"),
+    )
+    .await;
+
+    let Some(AcpTurnEvent::Failed(failure)) = events.last() else {
+        panic!("prompt timeout should produce a terminal failure");
+    };
+    assert!(failure.message.contains("timed out"));
+    for forbidden in [
+        "fixture-secret",
+        "prompt-secret",
+        "/home/alice/private",
+        "session-secret",
+    ] {
+        assert!(!failure.message.contains(forbidden));
+    }
+    assert_process_reaped(pid).await;
+}
+
 #[test]
 fn environment_variables_are_stripped_from_the_adapter() {
     const CHILD_MARKER: &str = "ACP_ENV_STRIP_TEST_CHILD";
@@ -672,6 +803,8 @@ fn environment_variables_are_stripped_from_the_adapter() {
         .expect("parse child environment report");
         assert_eq!(report["openaiApiKeyPresent"], false);
         assert_eq!(report["codexApiKeyPresent"], false);
+        assert_eq!(report["warpApiKeyPresent"], false);
+        assert_eq!(report["warpAccessTokenPresent"], false);
         assert_eq!(report["unrelatedSecretPresent"], false);
         return;
     }
@@ -687,6 +820,8 @@ fn environment_variables_are_stripped_from_the_adapter() {
         .env(REPORT_PATH, &report_path)
         .env("OPENAI_API_KEY", "must-not-reach-adapter")
         .env("CODEX_API_KEY", "must-not-reach-adapter")
+        .env("WARP_API_KEY", "must-not-reach-adapter")
+        .env("WARP_ACCESS_TOKEN", "must-not-reach-adapter")
         .env("ACP_UNRELATED_SECRET", "must-not-reach-adapter")
         .status()
         .expect("run isolated environment stripping test");

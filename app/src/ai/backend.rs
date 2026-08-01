@@ -1,6 +1,8 @@
 mod event;
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
 pub(crate) mod local_acp;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+mod telemetry;
 
 use std::path::PathBuf;
 
@@ -9,6 +11,8 @@ pub(crate) use event::{
 };
 pub use persistence::model::{AcpAgentId, PersistedAgentBackendIdentity};
 use sha2::{Digest, Sha256};
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+pub(crate) use telemetry::LocalAcpTelemetryEvent;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use crate::auth::AuthStateProvider;

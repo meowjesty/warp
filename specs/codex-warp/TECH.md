@@ -1247,6 +1247,68 @@ Exit criteria:
 - process/security tests pass on all supported desktop operating systems
 - no orphan adapter/Codex processes after normal completion, cancellation, crash, or app shutdown
 
+#### Phase 8 result (2026-08-01)
+
+**Status:** Linux implementation and deterministic verification are complete. macOS and Windows
+process/security verification is intentionally deferred from the current scope; those platforms
+remain required before treating the original cross-platform exit criterion as complete.
+
+**Account and service-boundary audit**
+
+- Local ACP dispatch returns from `BlocklistAIController::send_request_input` before hosted
+  conversation data, request parameters, credential refresh, `ResponseStream`, retry, quota, or
+  credit handling is constructed. The local path imports no server API provider and creates only a
+  local ACP stream, local history updates, a device snapshot save, and the telemetry described
+  below. Hosted dispatch and its optional Warp login flow are unchanged.
+- The logged-out GUI/TUI bootstrap and selection guarantees from Phases 1, 5, and 6 remain the
+  boundary: native logged-out profiles default to Codex, selecting Codex never starts Warp login,
+  and selecting hosted functionality is the explicit operation that may offer Warp login. ACP
+  conversation/session metadata remains device-local and guarded from server-token assignment,
+  cloud merge, sharing, fork, handoff, hosted title, and credit assumptions by persisted backend
+  identity.
+- `acp_client` has no Warp server/client, GraphQL, HTTP, user-info, preference, conversation,
+  quota, or credit dependency. Its deterministic fixture suite therefore exercises initialize,
+  auth, session, prompt, cancellation, and shutdown with no Warp token or reachable Warp API. The
+  subprocess environment test now starts from a parent containing `WARP_API_KEY`,
+  `WARP_ACCESS_TOKEN`, `OPENAI_API_KEY`, and `CODEX_API_KEY` and proves that none reaches the
+  adapter.
+- The adapter environment starts from `env_clear` and adds only reviewed process, locale,
+  certificate, proxy, desktop-session, temporary-directory, and Codex-home variables. Relative
+  `PATH` entries are removed. Codex authentication accepts only the adapter's sanitized
+  `chat-gpt` status; `api-key`, `gateway`, unauthenticated, malformed, and unknown states fail
+  closed. Warp never reads or transmits the cached Codex credential.
+
+**Privacy-safe telemetry**
+
+- Added separate `AgentMode.LocalAcp.TurnStarted` and `AgentMode.LocalAcp.TurnCompleted` events.
+  Their complete payload is limited to a resume boolean and a fixed outcome enum. They contain no
+  prompt or response content, tool arguments, paths, ACP session/message/tool IDs, model/provider
+  identifiers, credentials, cost, Warp user ID, or synthetic identity, and are explicitly marked
+  as containing no user-generated content.
+- Failure text remains user-visible locally but is reduced to the fixed `error` telemetry outcome.
+  Adapter stderr is continuously drained into a fixed-size buffer and discarded, so
+  adapter-controlled stderr cannot enter errors, logs, breadcrumbs, telemetry, or callers.
+
+**Linux lifecycle hardening and validation**
+
+- The adapter launches in its own process group. Normal shutdown, cancellation, protocol failure,
+  timeout, dropped final session handles (including app/model teardown), and transport drop all
+  converge on bounded group termination and child reaping. A Linux fixture now deliberately
+  detaches a descendant with null stdio; tests prove both the adapter and descendant are reaped on
+  explicit shutdown and final-handle drop.
+- Production actor tests cover malformed frames, clean EOF crashes, prompt timeout, initialization/
+  authentication/session cancellation, active-turn cancellation, full and overflowing queues,
+  cleanup-error precedence, and adapter-controlled stderr redaction. Crash/failure paths remove the
+  failed session actor so the next turn can start a fresh process or reload its persisted session.
+- Passed all 53 `acp_client` tests on Linux with three build jobs and three test threads. The full
+  Warp test graph compiles with `cargo check -j 3 -p warp --features tui --tests`; the only warnings
+  are the two pre-existing deprecated `try_next` calls in the orchestration event streamer.
+- A new clean-install GUI/TUI browser-login walkthrough was not repeated in Phase 8. The earlier
+  logged-out startup, selector, PTY, backend-availability, local-persistence, and adapter-auth
+  evidence remains applicable because this phase changes only local lifecycle telemetry and
+  process hardening. A full interactive clean-profile smoke test and macOS/Windows process matrix
+  remain release follow-ups.
+
 ## MVP boundary
 
 The first usable release should include Phases 0–6 with this deliberately constrained capability set:

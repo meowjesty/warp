@@ -18,11 +18,12 @@ use parking_lot::Mutex;
 use settings::Setting;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+use warp_core::send_telemetry_from_ctx;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::{
     AcpAgentConfig, AcpAgentId, AgentBackendContentSnapshot, AgentBackendEvent,
-    AgentBackendFinishReason, AgentBackendUsage,
+    AgentBackendFinishReason, AgentBackendUsage, LocalAcpTelemetryEvent,
 };
 use crate::ai::agent::CancellationReason;
 use crate::ai::agent::conversation::AIConversationId;
@@ -1061,6 +1062,7 @@ impl LocalAcpResponseStream {
             return;
         };
         self.terminal_event_emitted = true;
+        send_telemetry_from_ctx!(LocalAcpTelemetryEvent::cancelled(), ctx);
         ctx.emit(LocalAcpResponseStreamEvent::Cancelled {
             reason,
             conversation_id,
@@ -1072,6 +1074,9 @@ impl LocalAcpResponseStream {
             return;
         }
         self.terminal_event_emitted = true;
+        if let Some(telemetry) = LocalAcpTelemetryEvent::completed(&event) {
+            send_telemetry_from_ctx!(telemetry, ctx);
+        }
         ctx.emit(LocalAcpResponseStreamEvent::Backend(event));
     }
 }

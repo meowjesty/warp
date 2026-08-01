@@ -15,6 +15,8 @@ use agent_client_protocol::schema::v1::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
+#[cfg(target_os = "linux")]
+use command::blocking::Command;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, Lines, Stdin, Stdout};
@@ -62,6 +64,15 @@ struct Args {
     #[arg(long)]
     env_report_file: Option<PathBuf>,
 
+    /// Optional Linux-only path that receives a deliberately orphaned descendant PID.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    descendant_pid_file: Option<PathBuf>,
+
+    /// Emit adapter-controlled sensitive text on stderr for redaction tests.
+    #[arg(long)]
+    emit_sensitive_stderr: bool,
+
     /// Optional test-only path that captures received JSON-RPC requests.
     #[arg(long)]
     request_report_file: Option<PathBuf>,
@@ -102,6 +113,8 @@ async fn main() -> Result<()> {
         let report = json!({
             "openaiApiKeyPresent": std::env::var_os("OPENAI_API_KEY").is_some(),
             "codexApiKeyPresent": std::env::var_os("CODEX_API_KEY").is_some(),
+            "warpApiKeyPresent": std::env::var_os("WARP_API_KEY").is_some(),
+            "warpAccessTokenPresent": std::env::var_os("WARP_ACCESS_TOKEN").is_some(),
             "unrelatedSecretPresent": std::env::var_os("ACP_UNRELATED_SECRET").is_some(),
         });
         std::fs::write(env_report_file, serde_json::to_vec(&report)?).with_context(|| {
@@ -110,6 +123,13 @@ async fn main() -> Result<()> {
                 env_report_file.display()
             )
         })?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(descendant_pid_file) = &args.descendant_pid_file {
+        spawn_linux_descendant(descendant_pid_file)?;
+    }
+    if args.emit_sensitive_stderr {
+        eprintln!("fixture-secret prompt-secret /home/alice/private session-secret");
     }
 
     let stdin = tokio::io::stdin();
@@ -254,6 +274,23 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_descendant(pid_file: &PathBuf) -> Result<()> {
+    let descendant = Command::new("/bin/sh")
+        .args(["-c", "while :; do sleep 60; done"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawn fixture descendant")?;
+    std::fs::write(pid_file, descendant.id().to_string())
+        .with_context(|| format!("write fixture descendant PID to {}", pid_file.display()))?;
+    // The transport owns the entire process group. Forgetting this handle lets the
+    // test verify that group cleanup, rather than Rust `Child` ownership, reaps it.
+    std::mem::forget(descendant);
     Ok(())
 }
 

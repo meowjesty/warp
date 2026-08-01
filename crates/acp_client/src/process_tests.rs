@@ -24,6 +24,9 @@ fn environment_allowlist_excludes_credentials_and_unrelated_values() {
     )));
     assert!(!is_allowed_environment_variable(OsStr::new("WARP_API_KEY")));
     assert!(!is_allowed_environment_variable(OsStr::new(
+        "WARP_ACCESS_TOKEN"
+    )));
+    assert!(!is_allowed_environment_variable(OsStr::new(
         "ACP_UNRELATED_SECRET"
     )));
 }
