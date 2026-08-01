@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use acp_client::{
     AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPermissionDecision,
     AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan,
-    AcpPlanPriority, AcpPlanStatus, AcpSessionHandle, AcpSessionStart, AcpToolCallUpdate,
-    AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent,
+    AcpPlanPriority, AcpPlanStatus, AcpSessionConfigOption, AcpSessionConfigValue,
+    AcpSessionHandle, AcpSessionStart, AcpToolCallUpdate, AcpToolContent, AcpToolKind,
+    AcpToolLocation, AcpToolStatus, AcpTurnEvent,
 };
 use anyhow::{Context as _, anyhow};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use parking_lot::Mutex;
+use settings::Setting;
 use tokio::sync::Mutex as AsyncMutex;
-use warpui::{Entity, ModelContext, SingletonEntity};
+use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::{
     AcpAgentConfig, AcpAgentId, AgentBackendContentSnapshot, AgentBackendEvent,
@@ -23,8 +25,7 @@ use crate::ai::agent::CancellationReason;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryEvent;
 use crate::ai::blocklist::{BlocklistAIHistoryModel, ResponseStreamId};
-
-const LOCAL_ACP_DEV_OPT_IN: &str = "WARP_ENABLE_LOCAL_ACP";
+use crate::settings::{AISettings, AcpAgentLaunchSettings};
 
 const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 64;
 const PLAN_MESSAGE_ID: &str = "local-acp:plan";
@@ -185,12 +186,14 @@ struct AcpBackendPermissionEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcpSessionManagerEvent {
     PermissionChanged(AcpBackendPermissionId),
+    ConfigOptionsChanged(AIConversationId),
 }
 
 pub struct AcpSessionManager {
     sessions: AcpSessionRegistry,
     next_permission_id: u64,
     permissions: HashMap<AcpBackendPermissionId, AcpBackendPermissionEntry>,
+    config_options: HashMap<AIConversationId, Vec<AcpSessionConfigOption>>,
 }
 
 impl AcpSessionManager {
@@ -221,6 +224,7 @@ impl AcpSessionManager {
             sessions: AcpSessionRegistry::default(),
             next_permission_id: 0,
             permissions: HashMap::new(),
+            config_options: HashMap::new(),
         }
     }
 
@@ -236,6 +240,7 @@ impl AcpSessionManager {
         self.cancel_permissions_for_conversation(conversation_id, ctx);
         self.permissions
             .retain(|_, entry| entry.snapshot.conversation_id != conversation_id);
+        self.config_options.remove(&conversation_id);
         let Some(session) = self.sessions.current(conversation_id) else {
             return;
         };
@@ -318,6 +323,54 @@ impl AcpSessionManager {
         ctx.emit(AcpSessionManagerEvent::PermissionChanged(permission_id));
         ctx.notify();
         Some(permission_id)
+    }
+
+    pub fn set_config_options(
+        &mut self,
+        conversation_id: AIConversationId,
+        options: Vec<AcpSessionConfigOption>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        self.config_options.insert(conversation_id, options);
+        ctx.emit(AcpSessionManagerEvent::ConfigOptionsChanged(
+            conversation_id,
+        ));
+        ctx.notify();
+    }
+
+    pub fn config_options(&self, conversation_id: AIConversationId) -> &[AcpSessionConfigOption] {
+        self.config_options
+            .get(&conversation_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn set_config_option(
+        &mut self,
+        conversation_id: AIConversationId,
+        config_id: String,
+        value: AcpSessionConfigValue,
+        ctx: &mut ModelContext<Self>,
+    ) -> bool {
+        let Some(session) = self.sessions.current(conversation_id) else {
+            return false;
+        };
+        let handle = session.handle;
+        let _ = ctx.spawn(
+            async move { handle.set_config_option(config_id, value).await },
+            move |manager, result, ctx| {
+                if result.is_ok()
+                    && let Some(session) = manager.sessions.current(conversation_id)
+                {
+                    manager.set_config_options(
+                        conversation_id,
+                        session.handle.config_options(),
+                        ctx,
+                    );
+                }
+            },
+        );
+        true
     }
 
     pub fn permission(
@@ -580,21 +633,26 @@ struct ToolCallSnapshot {
     locations: Vec<AcpToolLocation>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovedAcpLaunchConfig(AcpLaunchConfig);
+
+impl ApprovedAcpLaunchConfig {
+    fn into_inner(self) -> AcpLaunchConfig {
+        self.0
+    }
+}
+
 pub(crate) struct LocalAcpRequest {
     pub id: ResponseStreamId,
     pub conversation_id: AIConversationId,
     pub prompt: String,
-    pub working_directory: PathBuf,
-    pub agent_id: AcpAgentId,
-    pub session_start: AcpSessionStart,
+    pub launch_config: ApprovedAcpLaunchConfig,
 }
 
 struct RunTurnRequest {
     conversation_id: AIConversationId,
     prompt: String,
-    working_directory: PathBuf,
-    agent_id: AcpAgentId,
-    session_start: AcpSessionStart,
+    launch_config: ApprovedAcpLaunchConfig,
     sessions: AcpSessionRegistry,
     cancelled: Arc<AtomicBool>,
     termination_started: Arc<AtomicBool>,
@@ -626,9 +684,7 @@ impl LocalAcpResponseStream {
             id,
             conversation_id,
             prompt,
-            working_directory,
-            agent_id,
-            session_start,
+            launch_config,
         } = request;
         let cancelled = Arc::new(AtomicBool::new(false));
         let producer_cancelled = cancelled.clone();
@@ -643,9 +699,7 @@ impl LocalAcpResponseStream {
                 let result = run_turn(RunTurnRequest {
                     conversation_id,
                     prompt,
-                    working_directory,
-                    agent_id,
-                    session_start,
+                    launch_config,
                     sessions: producer_sessions,
                     cancelled: producer_cancelled.clone(),
                     termination_started: producer_termination_started.clone(),
@@ -847,6 +901,11 @@ impl LocalAcpResponseStream {
                     AgentBackendEvent::PermissionRequested(request),
                 ));
             }
+            AcpTurnEvent::ConfigOptionsUpdated(options) => {
+                ctx.emit(LocalAcpResponseStreamEvent::Backend(
+                    AgentBackendEvent::ConfigOptionsUpdated(options),
+                ));
+            }
             AcpTurnEvent::UsageUpdated(usage) => {
                 ctx.emit(LocalAcpResponseStreamEvent::Backend(
                     AgentBackendEvent::UsageUpdated(AgentBackendUsage {
@@ -960,9 +1019,7 @@ async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
     let RunTurnRequest {
         conversation_id,
         prompt,
-        working_directory,
-        agent_id,
-        session_start,
+        launch_config,
         sessions,
         cancelled,
         termination_started,
@@ -980,10 +1037,8 @@ async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ensure_local_acp_execution_approved()?;
-    let config = local_acp_launch_config(working_directory, &agent_id, session_start)?;
     let (managed_session, launch) = sessions
-        .get_or_start(conversation_id, config)
+        .get_or_start(conversation_id, launch_config.into_inner())
         .context("Failed to spawn the local ACP session")?;
     let generation = managed_session.generation;
     let session = managed_session.handle.clone();
@@ -1117,64 +1172,52 @@ async fn run_turn(request: RunTurnRequest) -> anyhow::Result<()> {
     }
 }
 
-pub(crate) fn ensure_local_acp_execution_approved() -> anyhow::Result<()> {
-    require_local_acp_dev_opt_in(environment_override(LOCAL_ACP_DEV_OPT_IN)?.as_deref())
-}
-
-fn require_local_acp_dev_opt_in(value: Option<&str>) -> anyhow::Result<()> {
-    if value == Some("1") {
-        return Ok(());
-    }
-    Err(anyhow!(
-        "Local ACP execution is experimental; set {LOCAL_ACP_DEV_OPT_IN}=1 to approve launching the configured adapter"
-    ))
-}
-
-fn local_acp_launch_config(
+pub(crate) fn approved_local_acp_launch_config(
     working_directory: PathBuf,
     agent_id: &AcpAgentId,
     session_start: AcpSessionStart,
-) -> anyhow::Result<AcpLaunchConfig> {
-    AcpAgentConfig::configured(agent_id)
-        .ok_or_else(|| anyhow!("The configured local ACP agent is unavailable"))?;
-    let command = environment_override("WARP_ACP_COMMAND")?;
-    let args_json = environment_override("WARP_ACP_ARGS_JSON")?;
-    let mut config =
-        launch_config_from_overrides(working_directory, command.as_deref(), args_json.as_deref())?;
-    config.session_start = session_start;
-    Ok(config)
+    ctx: &AppContext,
+) -> anyhow::Result<ApprovedAcpLaunchConfig> {
+    let settings = AISettings::as_ref(ctx);
+    approved_launch_config(
+        working_directory,
+        agent_id,
+        session_start,
+        settings.codex_acp_launch_config.value(),
+        settings
+            .confirmed_codex_acp_launch_config_hash
+            .value()
+            .as_deref(),
+    )
 }
 
-fn environment_override(name: &str) -> anyhow::Result<Option<String>> {
-    match std::env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(anyhow!("{name} must contain valid Unicode")),
-    }
-}
-
-fn launch_config_from_overrides(
+fn approved_launch_config(
     working_directory: PathBuf,
-    command: Option<&str>,
-    args_json: Option<&str>,
-) -> anyhow::Result<AcpLaunchConfig> {
-    let configured_agent = AcpAgentConfig::codex();
-    let default_command = configured_agent
-        .executable
-        .to_str()
-        .ok_or_else(|| anyhow!("The configured local ACP executable must be valid Unicode"))?;
-    let command = command.unwrap_or(default_command).trim();
-    if command.is_empty() {
-        return Err(anyhow!("WARP_ACP_COMMAND must not be empty"));
+    agent_id: &AcpAgentId,
+    session_start: AcpSessionStart,
+    launch_settings: &AcpAgentLaunchSettings,
+    confirmed_fingerprint: Option<&str>,
+) -> anyhow::Result<ApprovedAcpLaunchConfig> {
+    let configured_agent =
+        AcpAgentConfig::configured_with_launch_settings(agent_id, launch_settings)
+            .ok_or_else(|| anyhow!("The configured local ACP agent is unavailable"))?;
+    if configured_agent.executable.as_os_str().is_empty() {
+        return Err(anyhow!(
+            "The configured local ACP executable must not be empty"
+        ));
     }
 
-    let args = match args_json {
-        Some(args_json) => serde_json::from_str::<Vec<String>>(args_json)
-            .context("WARP_ACP_ARGS_JSON must be a JSON array of strings")?,
-        None => configured_agent.args,
-    };
+    let fingerprint = configured_agent.launch_fingerprint();
+    if confirmed_fingerprint != Some(fingerprint.as_str()) {
+        return Err(anyhow!(
+            "Confirm the configured Codex ACP executable and arguments before launching it"
+        ));
+    }
 
-    Ok(AcpLaunchConfig::new(command, working_directory).args(args))
+    let mut config = AcpLaunchConfig::new(configured_agent.executable, working_directory)
+        .args(configured_agent.args);
+    config.session_start = session_start;
+    Ok(ApprovedAcpLaunchConfig(config))
 }
 
 fn normalize_finish_reason(reason: AcpFinishReason) -> AgentBackendFinishReason {

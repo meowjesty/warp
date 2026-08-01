@@ -2,9 +2,10 @@
 //! business logic for integrating the terminal view with the pane infra (`crate::pane_group`).
 use settings::Setting as _;
 use warp_core::context_flag::ContextFlag;
+use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
-    ConstrainedBox, CrossAxisAlignment, Empty, Flex, MainAxisAlignment, MainAxisSize,
-    ParentElement, Shrinkable,
+    ConstrainedBox, CornerRadius, CrossAxisAlignment, Empty, Flex, MainAxisAlignment, MainAxisSize,
+    ParentElement, Radius, Shrinkable, Text,
 };
 use warpui::prelude::{ChildView, Container};
 use warpui::text_layout::ClipConfig;
@@ -22,6 +23,7 @@ use super::{Event, PaneConfiguration, TerminalAction, TerminalViewState, Viewer}
 use crate::ai::agent::conversation::{
     AIConversation, ConversationStatus, ServerAIConversationMetadata,
 };
+use crate::ai::backend::PersistedAgentBackendIdentity;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::agent_view::orchestration_conversation_links::parent_conversation_navigation_card;
 use crate::ai::blocklist::orchestration_topology::orchestration_aware_conversation_status;
@@ -176,8 +178,14 @@ impl TerminalView {
             .agent_view_state()
             .active_conversation_id()?;
 
+        // Don't show share controls for device-local ACP conversations.
+        let history = BlocklistAIHistoryModel::as_ref(ctx);
+        if !history.can_conversation_be_shared(&conversation_id) {
+            return None;
+        }
+
         // Don't show share button for empty conversations
-        let conversation = BlocklistAIHistoryModel::as_ref(ctx).conversation(&conversation_id)?;
+        let conversation = history.conversation(&conversation_id)?;
         if conversation.is_empty() {
             return None;
         }
@@ -369,6 +377,29 @@ impl TerminalView {
                     Shrinkable::new(1.0, title_text).finish()
                 };
             center_row.add_child(title_element);
+        }
+
+        let is_acp_conversation = BlocklistAIHistoryModel::as_ref(app)
+            .active_conversation(self.view_id)
+            .is_some_and(|conversation| {
+                matches!(
+                    conversation.backend_identity(),
+                    PersistedAgentBackendIdentity::Acp { .. }
+                )
+            });
+        if is_acp_conversation {
+            let badge = Text::new("ACP", appearance.ui_font_family(), 10.)
+                .with_color(theme.nonactive_ui_text_color().into())
+                .finish();
+            center_row.add_child(
+                Container::new(badge)
+                    .with_background(internal_colors::fg_overlay_2(theme))
+                    .with_horizontal_padding(5.)
+                    .with_vertical_padding(1.)
+                    .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+                    .with_margin_left(6.)
+                    .finish(),
+            );
         }
 
         center_row.finish()

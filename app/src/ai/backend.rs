@@ -8,9 +8,11 @@ pub(crate) use event::{
     AgentBackendContentSnapshot, AgentBackendEvent, AgentBackendFinishReason, AgentBackendUsage,
 };
 pub use persistence::model::{AcpAgentId, PersistedAgentBackendIdentity};
+use sha2::{Digest, Sha256};
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use crate::auth::AuthStateProvider;
+use crate::settings::AcpAgentLaunchSettings;
 
 pub const CODEX_ACP_AGENT_ID: &str = "codex";
 
@@ -50,10 +52,37 @@ impl AcpAgentConfig {
         }
     }
 
-    pub fn configured(agent_id: &AcpAgentId) -> Option<Self> {
-        let config = Self::codex();
+    pub fn codex_with_launch_settings(settings: &AcpAgentLaunchSettings) -> Self {
+        Self {
+            executable: settings.executable.clone(),
+            args: settings.args.clone(),
+            ..Self::codex()
+        }
+    }
+
+    pub fn configured_with_launch_settings(
+        agent_id: &AcpAgentId,
+        settings: &AcpAgentLaunchSettings,
+    ) -> Option<Self> {
+        let config = Self::codex_with_launch_settings(settings);
         (config.id == *agent_id).then_some(config)
     }
+
+    pub fn launch_fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"warp-acp-launch-config-v1\0");
+        update_launch_fingerprint(&mut hasher, self.id.as_str().as_bytes());
+        update_launch_fingerprint(&mut hasher, self.executable.as_os_str().as_encoded_bytes());
+        for argument in &self.args {
+            update_launch_fingerprint(&mut hasher, argument.as_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+}
+
+fn update_launch_fingerprint(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 /// Why an Agent backend cannot currently be selected.

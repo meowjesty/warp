@@ -7,8 +7,9 @@ use futures::StreamExt;
 use futures::io::{BufReader, Cursor};
 
 use super::{
-    CappedLines, MAX_PROTOCOL_FRAME_BYTES, PROCESS_ERROR_CODE, combine_protocol_and_cleanup,
-    is_allowed_environment_variable, process_error, resolve_executable_in_path, reviewed_path,
+    AcpExecutableReadiness, CappedLines, MAX_PROTOCOL_FRAME_BYTES, PROCESS_ERROR_CODE,
+    combine_protocol_and_cleanup, executable_readiness, executable_readiness_with_path,
+    is_allowed_environment_variable, process_error, reviewed_path,
 };
 
 #[test]
@@ -44,9 +45,53 @@ fn reviewed_path_excludes_relative_entries() {
     assert_eq!(reviewed_path(&path), std::env::join_paths([absolute]).ok());
 }
 
+#[test]
+fn executable_readiness_reports_resolved_explicit_executable() {
+    let executable = std::env::current_exe().expect("resolve test executable");
+
+    assert_eq!(
+        executable_readiness(&executable),
+        AcpExecutableReadiness::Ready {
+            resolved_path: executable
+        }
+    );
+}
+
+#[test]
+fn executable_readiness_reports_missing_explicit_executable() {
+    let directory = tempfile::tempdir().expect("create executable directory");
+    let executable = directory.path().join("missing-acp-adapter");
+
+    assert_eq!(
+        executable_readiness(executable),
+        AcpExecutableReadiness::NotFound
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn executable_resolution_ignores_relative_path_entries() {
+fn executable_readiness_rejects_non_executable_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("create executable directory");
+    let executable = directory.path().join("codex-acp");
+    std::fs::write(&executable, b"#!/bin/sh\n").expect("write executable fixture");
+    let mut permissions = executable
+        .metadata()
+        .expect("read executable metadata")
+        .permissions();
+    permissions.set_mode(0o600);
+    std::fs::set_permissions(&executable, permissions).expect("clear executable permission");
+
+    assert_eq!(
+        executable_readiness(executable),
+        AcpExecutableReadiness::NotFound
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_readiness_ignores_relative_path_entries() {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().expect("create executable directory");
@@ -62,12 +107,14 @@ fn executable_resolution_ignores_relative_path_entries() {
         .expect("construct test PATH");
 
     assert_eq!(
-        resolve_executable_in_path(Path::new("codex-acp"), &path),
-        Some(executable)
+        executable_readiness_with_path(Path::new("codex-acp"), &path),
+        AcpExecutableReadiness::Ready {
+            resolved_path: executable
+        }
     );
     assert_eq!(
-        resolve_executable_in_path(Path::new("workspace-adapter"), OsStr::new(".")),
-        None
+        executable_readiness_with_path(Path::new("workspace-adapter"), OsStr::new(".")),
+        AcpExecutableReadiness::NotFound
     );
 }
 

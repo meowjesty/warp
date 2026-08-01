@@ -838,16 +838,13 @@ objects plus cross-platform process hardening remain Phase 8.
   never converted into executable Warp actions. ACP usage records context-window
   occupancy and optional provider cost without fabricating Warp credits or per-turn
   input/output token counts.
-- Added an internal configuration path that defaults to an already-installed
-  `codex-acp` executable with no arguments. Bare executable names are resolved to an
-  absolute executable only through absolute `PATH` entries, so `.` or another relative
-  entry cannot select checkout-local code. Developers may override the executable and
-  argv without a shell through `WARP_ACP_COMMAND` and `WARP_ACP_ARGS_JSON`; the pinned
-  `npx -y @agentclientprotocol/codex-acp@1.1.7` path is therefore explicit opt-in rather
-  than silent network execution. Until the polished executable/argv confirmation flow is
-  added, app execution also requires the explicit development opt-in
-  `WARP_ENABLE_LOCAL_ACP=1`; command/argument overrides alone never cause a launch.
-  Polished, device-local per-agent approval remains a later UI phase.
+- Phase 2 initially added an internal configuration path that defaulted to an
+  already-installed `codex-acp` executable with no arguments. Bare executable names were
+  resolved only through absolute `PATH` entries, so `.` or another relative entry could not
+  select checkout-local code. During the spike this path used `WARP_ACP_COMMAND`,
+  `WARP_ACP_ARGS_JSON`, and the explicit `WARP_ENABLE_LOCAL_ACP=1` development opt-in; Phase 5
+  removed those temporary environment controls in favor of the single typed device-local
+  setting and exact executable/argv confirmation flow described below.
 
 **Validation**
 
@@ -995,6 +992,73 @@ Exit criteria:
 - GUI startup does not open Warp login unless the user explicitly selects a hosted/cloud action
 - existing hosted UX is unchanged after optional Warp login and `Warp Hosted` selection
 - no custom one-off button theme is introduced
+
+#### Phase 5 result (2026-07-31)
+
+**Status:** implementation complete for the native GUI path. The deterministic runtime,
+settings, and controller tests pass. Live pixel-level GUI verification remains pending because
+this environment does not provide a display and the evaluated `codex-acp` executable is not
+installed on `PATH`.
+
+**Device-local configuration and launch approval**
+
+- Added a schema-visible, device-local `agents.acp.codex` setting containing an executable path
+  and ordered argument vector. The built-in Codex definition consumes that setting without
+  modeling Codex as a Warp `LLMId`. The previous `WARP_ENABLE_LOCAL_ACP`, `WARP_ACP_COMMAND`,
+  and `WARP_ACP_ARGS_JSON` production path was removed so there is one launch source of truth.
+- Added a versioned SHA-256 launch fingerprint over the ACP agent ID, executable bytes, and each
+  length-delimited argument in order. A private, never-synced setting stores the confirmed
+  fingerprint. The controller constructs an unforgeable approved launch wrapper and validates
+  the exact fingerprint before mutating conversation history or launching a process, so the GUI
+  modal is not the only enforcement boundary.
+- Added a workspace-owned confirmation modal using existing `PrimaryTheme` and `NakedTheme`
+  buttons. It displays the executable separately from every argv entry, disables launch when the
+  shared ACP readiness resolver cannot find an executable, persists approval only after the
+  setting save succeeds, and is shown again after any launch tuple change. No shell command is
+  assembled or executed by the modal.
+- Added a non-launching `acp_client::executable_readiness` API and routed the real process launcher
+  through the same resolver. Explicit paths and secure absolute `PATH` entries share one policy;
+  relative `PATH` entries and non-executable files are rejected.
+
+**GUI selection, negotiated options, and account independence**
+
+- Added a retained Agent backend selector built from the existing Agent input button theme and
+  generic menu component. It displays the active conversation's immutable backend when present,
+  otherwise the next-conversation selection. Choosing a different backend always creates a fresh
+  conversation. Choosing Warp Agent while logged out explicitly opens the existing Warp login
+  flow; choosing Codex never does.
+- Added an AI settings section showing the configured executable, every argv entry, resolved
+  readiness, exact-fingerprint confirmation, the install command
+  `npm install -g @agentclientprotocol/codex-acp`, and visible browser-auth guidance via
+  `codex login`. Warp does not read Codex credential files or start a hidden login process.
+- Promoted ACP session configuration options into normalized runtime snapshots and actor-owned
+  `set_session_config_option` requests with exact ID, type, and value validation. The GUI hides
+  hosted profile/`LLMId` controls for ACP conversations and shows adapter-advertised `Model` and
+  `ThoughtLevel` choices after session negotiation. Unknown/custom options remain preserved in
+  the runtime snapshot. Sandbox and approval controls are intentionally hidden rather than
+  guessed from labels because the evaluated adapter's stable identifiers were not available in
+  this environment.
+
+**Identity and hosted-only behavior**
+
+- Added a neutral theme-token `ACP` badge to active ACP pane headers and a local ACP backend field
+  to conversation details. ACP details no longer report Warp credits as zero or default the
+  execution harness to Oz.
+- Hosted profile/model and inline model selectors are unavailable for ACP conversations. Share,
+  remote-control sharing, local-to-cloud handoff, and fork/continue paths are gated by persisted
+  backend identity at both presentation and model/action boundaries. Existing hosted behavior is
+  unchanged when `Warp Agent` is selected.
+
+**Validation**
+
+- All 37 `acp_client` tests pass, including readiness resolution, configuration snapshot/update
+  ordering, exact select/boolean setting, invalid-ID/value rejection, permissions, cancellation,
+  session reload, environment stripping, and child reaping.
+- Five focused backend identity/fingerprint tests, ten Warp local-ACP adapter tests, and all 35 AI
+  settings tests pass with Cargo limited to three build jobs and three test threads.
+- The native Warp test binary compiles with the Phase 5 GUI components. Only the pre-existing
+  deprecated `try_next` warnings were emitted. Live adapter and GUI visual checks are deferred
+  until `codex-acp` and a display are available.
 
 ### Phase 6 — TUI configuration, selector, and verification
 

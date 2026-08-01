@@ -3,11 +3,13 @@ use std::path::PathBuf;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, ContentBlock, ContentChunk, Cost, Implementation, InitializeResponse,
-    LoadSessionResponse, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan,
-    PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptResponse, RequestPermissionRequest,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    AgentCapabilities, ConfigOptionUpdate, ContentBlock, ContentChunk, Cost, Implementation,
+    InitializeResponse, LoadSessionResponse, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptResponse,
+    RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionNotification, SessionUpdate, SetSessionConfigOptionResponse,
+    StopReason, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind, UsageUpdate,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
@@ -16,6 +18,20 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, Lines, Stdin, Stdout};
 
 const SESSION_ID: &str = "fixture-session";
+
+struct FixtureConfig {
+    model: &'static str,
+    thinking: bool,
+}
+
+impl Default for FixtureConfig {
+    fn default() -> Self {
+        Self {
+            model: "fixture-fast",
+            thinking: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 enum Behavior {
@@ -70,6 +86,7 @@ async fn main() -> Result<()> {
     let stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
     let mut writer = BufWriter::new(stdout);
+    let mut fixture_config = FixtureConfig::default();
 
     while let Some(line) = lines.next_line().await.context("read ACP request")? {
         let message: Value = serde_json::from_str(&line).context("parse ACP request")?;
@@ -107,12 +124,11 @@ async fn main() -> Result<()> {
                 if matches!(args.behavior, Behavior::HangOnNewSession) {
                     future::pending::<()>().await;
                 }
-                write_response(
-                    &mut writer,
-                    required_id(id, method)?,
+                let response = response_with_config_options(
                     NewSessionResponse::new(SESSION_ID),
-                )
-                .await?;
+                    &fixture_config,
+                )?;
+                write_response(&mut writer, required_id(id, method)?, response).await?;
             }
             "session/load" => {
                 if message.pointer("/params/sessionId").and_then(Value::as_str) != Some(SESSION_ID)
@@ -136,20 +152,31 @@ async fn main() -> Result<()> {
                     ))),
                 )
                 .await?;
-                write_response(
-                    &mut writer,
-                    required_id(id, method)?,
-                    LoadSessionResponse::new(),
-                )
-                .await?;
+                let response =
+                    response_with_config_options(LoadSessionResponse::new(), &fixture_config)?;
+                write_response(&mut writer, required_id(id, method)?, response).await?;
             }
             "session/set_mode" => {
                 write_response(&mut writer, required_id(id, method)?, json!({})).await?;
             }
+            "session/set_config_option" => {
+                set_config_option(&message, &mut fixture_config)?;
+                let response = response_with_config_options(
+                    SetSessionConfigOptionResponse::new(fixture_config_options(&fixture_config)),
+                    &fixture_config,
+                )?;
+                write_response(&mut writer, required_id(id, method)?, response).await?;
+            }
             "session/prompt" => match args.behavior {
                 Behavior::Normal | Behavior::NoLoadCapability => {
-                    handle_prompt(&message, required_id(id, method)?, &mut lines, &mut writer)
-                        .await?;
+                    handle_prompt(
+                        &message,
+                        required_id(id, method)?,
+                        &mut lines,
+                        &mut writer,
+                        &mut fixture_config,
+                    )
+                    .await?;
                 }
                 Behavior::MalformedOnPrompt => {
                     writer.write_all(b"{malformed-json\n").await?;
@@ -177,6 +204,7 @@ async fn handle_prompt(
     request_id: Value,
     lines: &mut Lines<BufReader<Stdin>>,
     writer: &mut BufWriter<Stdout>,
+    fixture_config: &mut FixtureConfig,
 ) -> Result<()> {
     let prompt = message
         .pointer("/params/prompt/0/text")
@@ -265,6 +293,18 @@ async fn handle_prompt(
         write_normalization_updates(writer).await?;
     }
 
+    if prompt.contains("config update") {
+        fixture_config.model = "fixture-smart";
+        fixture_config.thinking = true;
+        write_session_update(
+            writer,
+            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(fixture_config_options(
+                fixture_config,
+            ))),
+        )
+        .await?;
+    }
+
     write_session_update(
         writer,
         SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
@@ -273,6 +313,71 @@ async fn handle_prompt(
     )
     .await?;
     write_response(writer, request_id, PromptResponse::new(StopReason::EndTurn)).await
+}
+
+fn fixture_config_options(config: &FixtureConfig) -> Vec<SessionConfigOption> {
+    vec![
+        SessionConfigOption::select(
+            "fixture-model",
+            "Fixture model",
+            config.model,
+            vec![
+                SessionConfigSelectOption::new("fixture-fast", "Fixture Fast")
+                    .description("Fast fixture model"),
+                SessionConfigSelectOption::new("fixture-smart", "Fixture Smart")
+                    .description("Smart fixture model"),
+            ],
+        )
+        .description("Model used by the deterministic fixture")
+        .category(SessionConfigOptionCategory::Model),
+        SessionConfigOption::boolean("fixture-thinking", "Fixture thinking", config.thinking)
+            .description("Enable deterministic fixture reasoning")
+            .category(SessionConfigOptionCategory::Other("_fixture".to_owned())),
+    ]
+}
+
+fn response_with_config_options(response: impl Serialize, config: &FixtureConfig) -> Result<Value> {
+    let mut response = serde_json::to_value(response)?;
+    let mut config_options = serde_json::to_value(fixture_config_options(config))?
+        .as_array()
+        .cloned()
+        .expect("fixture configuration options serialize as an array");
+    config_options.push(json!({
+        "id": "fixture-future-option",
+        "name": "Fixture future option",
+        "description": "Unsupported fixture option kind",
+        "category": "thought_level",
+        "type": "slider",
+        "currentValue": 2,
+        "options": [],
+    }));
+    response["configOptions"] = Value::Array(config_options);
+    Ok(response)
+}
+
+fn set_config_option(message: &Value, config: &mut FixtureConfig) -> Result<()> {
+    if message.pointer("/params/sessionId").and_then(Value::as_str) != Some(SESSION_ID) {
+        bail!("fixture received an unexpected session ID for configuration update");
+    }
+    let config_id = message.pointer("/params/configId").and_then(Value::as_str);
+    let kind = message.pointer("/params/type").and_then(Value::as_str);
+    let value = message.pointer("/params/value");
+    match (config_id, kind, value) {
+        (Some("fixture-model"), None, Some(Value::String(value)))
+            if value == "fixture-fast" || value == "fixture-smart" =>
+        {
+            config.model = if value == "fixture-fast" {
+                "fixture-fast"
+            } else {
+                "fixture-smart"
+            };
+        }
+        (Some("fixture-thinking"), Some("boolean"), Some(Value::Bool(value))) => {
+            config.thinking = *value;
+        }
+        _ => bail!("fixture received an invalid session configuration update"),
+    }
+    Ok(())
 }
 
 async fn write_normalization_updates(writer: &mut BufWriter<Stdout>) -> Result<()> {

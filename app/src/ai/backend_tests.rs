@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use warpui::{App, SingletonEntity as _};
 
 use super::{
@@ -5,19 +7,53 @@ use super::{
     BackendUnavailableReason,
 };
 use crate::auth::AuthStateProvider;
+use crate::settings::AcpAgentLaunchSettings;
 
 #[test]
 fn codex_configuration_has_stable_device_local_identity() {
     let config = AcpAgentConfig::codex();
 
+    let launch_settings = AcpAgentLaunchSettings::default();
     assert_eq!(config.id.as_str(), "codex");
     assert_eq!(
-        AcpAgentConfig::configured(&config.id)
+        AcpAgentConfig::configured_with_launch_settings(&config.id, &launch_settings)
             .expect("Codex should be configured")
             .id,
         config.id
     );
-    assert!(AcpAgentConfig::configured(&AcpAgentId::new("unknown")).is_none());
+    assert!(
+        AcpAgentConfig::configured_with_launch_settings(
+            &AcpAgentId::new("unknown"),
+            &launch_settings,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn launch_fingerprint_is_stable_and_covers_executable_and_ordered_arguments() {
+    let settings = AcpAgentLaunchSettings {
+        executable: PathBuf::from("codex-acp"),
+        args: vec!["--model".to_owned(), "gpt-5".to_owned()],
+    };
+    let config = AcpAgentConfig::codex_with_launch_settings(&settings);
+    let fingerprint = config.launch_fingerprint();
+
+    assert_eq!(fingerprint, config.launch_fingerprint());
+
+    let mut changed_executable = settings.clone();
+    changed_executable.executable = PathBuf::from("custom-codex-acp");
+    assert_ne!(
+        fingerprint,
+        AcpAgentConfig::codex_with_launch_settings(&changed_executable).launch_fingerprint()
+    );
+
+    let mut reordered_arguments = settings;
+    reordered_arguments.args.reverse();
+    assert_ne!(
+        fingerprint,
+        AcpAgentConfig::codex_with_launch_settings(&reordered_arguments).launch_fingerprint()
+    );
 }
 
 #[test]

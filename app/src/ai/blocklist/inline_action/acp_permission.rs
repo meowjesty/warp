@@ -55,7 +55,9 @@ impl AcpPermissionView {
                 })
         });
         ctx.subscribe_to_model(&AcpSessionManager::handle(ctx), move |_, _, event, ctx| {
-            let AcpSessionManagerEvent::PermissionChanged(changed_id) = event;
+            let AcpSessionManagerEvent::PermissionChanged(changed_id) = event else {
+                return;
+            };
             if *changed_id == permission_id {
                 ctx.notify();
             }

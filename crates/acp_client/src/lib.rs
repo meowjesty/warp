@@ -27,9 +27,12 @@ pub use error::{AcpError, AcpErrorKind};
 pub use event::{
     AcpContentDelta, AcpCost, AcpFinishReason, AcpPermissionDecision, AcpPermissionOption,
     AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan, AcpPlanEntry,
-    AcpPlanPriority, AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind,
-    AcpToolLocation, AcpToolStatus, AcpTurnEvent, AcpTurnFailure, AcpUsage,
+    AcpPlanPriority, AcpPlanStatus, AcpSessionConfigOption, AcpSessionConfigOptionCategory,
+    AcpSessionConfigOptionKind, AcpSessionConfigSelectOption, AcpSessionConfigValue,
+    AcpToolCallUpdate, AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent,
+    AcpTurnFailure, AcpUsage,
 };
+pub use process::{AcpExecutableReadiness, executable_readiness};
 use serde::Serialize;
 use serde_json::json;
 pub use session::{

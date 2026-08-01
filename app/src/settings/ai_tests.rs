@@ -34,6 +34,30 @@ fn create_test_request_limit_info(
 }
 
 #[test]
+fn codex_acp_launch_configuration_is_local_public_and_shared_by_gui_and_tui() {
+    let setting = CodexAcpLaunchConfig::new(None);
+    assert_eq!(setting.value(), &AcpAgentLaunchSettings::default());
+    assert_eq!(CodexAcpLaunchConfig::toml_path(), Some("agents.acp.codex"));
+    assert_eq!(CodexAcpLaunchConfig::sync_to_cloud(), SyncToCloud::Never);
+    assert!(!CodexAcpLaunchConfig::is_private());
+
+    let entry = inventory::iter::<SettingSchemaEntry>
+        .into_iter()
+        .find(|entry| entry.hierarchy == Some("agents.acp") && entry.storage_key == "codex")
+        .expect("expected Codex ACP launch configuration schema entry");
+    let surfaces: SettingSurfaces = (entry.surfaces_fn)();
+    assert!(surfaces.includes(SettingsMode::Gui));
+    assert!(surfaces.includes(SettingsMode::Tui));
+
+    assert_eq!(
+        ConfirmedCodexAcpLaunchConfigHash::sync_to_cloud(),
+        SyncToCloud::Never
+    );
+    assert!(ConfirmedCodexAcpLaunchConfigHash::is_private());
+    assert!(ConfirmedCodexAcpLaunchConfigHash::toml_path().is_none());
+}
+
+#[test]
 fn auto_approve_denylist_bypass_defaults_on_and_is_available_in_gui_and_tui_settings() {
     let setting = AutoApproveBypassesCommandDenylist::new(None);
     assert!(*setting.value());

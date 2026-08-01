@@ -1576,7 +1576,9 @@ impl AIBlock {
             ctx.subscribe_to_model(
                 &AcpSessionManager::handle(ctx),
                 |block, _, event: &AcpSessionManagerEvent, ctx| {
-                    let AcpSessionManagerEvent::PermissionChanged(permission_id) = event;
+                    let AcpSessionManagerEvent::PermissionChanged(permission_id) = event else {
+                        return;
+                    };
                     let permission = AcpSessionManager::as_ref(ctx).permission(*permission_id);
                     let applies = permission.is_some_and(|permission| {
                         permission.conversation_id == block.client_ids.conversation_id

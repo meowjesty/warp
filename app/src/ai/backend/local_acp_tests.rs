@@ -9,9 +9,7 @@ async fn cancellation_before_turn_start_emits_completion_without_launching() {
     run_turn(RunTurnRequest {
         conversation_id: AIConversationId::new(),
         prompt: "ignored".to_string(),
-        working_directory: PathBuf::from("/tmp"),
-        agent_id: AcpAgentId::new("codex"),
-        session_start: AcpSessionStart::New,
+        launch_config: ApprovedAcpLaunchConfig(AcpLaunchConfig::new("ignored", "/tmp")),
         sessions: AcpSessionRegistry::default(),
         cancelled,
         termination_started: termination_started.clone(),
@@ -35,45 +33,70 @@ fn stale_session_generation_cannot_remove_a_replacement() {
 }
 
 #[test]
-fn local_acp_execution_requires_explicit_development_opt_in() {
-    assert!(require_local_acp_dev_opt_in(Some("1")).is_ok());
-    assert!(require_local_acp_dev_opt_in(None).is_err());
-    assert!(require_local_acp_dev_opt_in(Some("true")).is_err());
-}
-
-#[test]
-fn launch_config_uses_installed_codex_acp_by_default() {
+fn launch_config_requires_the_exact_confirmed_fingerprint() {
     let cwd = PathBuf::from("/tmp");
-    let config = launch_config_from_overrides(cwd.clone(), None, None).unwrap();
+    let launch_settings = AcpAgentLaunchSettings {
+        executable: PathBuf::from("custom-acp"),
+        args: vec!["--mode".to_string(), "test".to_string()],
+    };
+    let agent = AcpAgentConfig::codex_with_launch_settings(&launch_settings);
 
-    assert_eq!(config.executable, PathBuf::from("codex-acp"));
-    assert!(config.args.is_empty());
+    let unconfirmed = approved_launch_config(
+        cwd.clone(),
+        &agent.id,
+        AcpSessionStart::New,
+        &launch_settings,
+        None,
+    );
+    assert!(unconfirmed.is_err());
+
+    let ApprovedAcpLaunchConfig(config) = approved_launch_config(
+        cwd.clone(),
+        &agent.id,
+        AcpSessionStart::New,
+        &launch_settings,
+        Some(&agent.launch_fingerprint()),
+    )
+    .unwrap();
+    assert_eq!(config.executable, PathBuf::from("custom-acp"));
+    assert_eq!(config.args, vec!["--mode".to_string(), "test".to_string()]);
     assert_eq!(config.cwd, cwd);
     assert!(config.query_authentication_status);
 }
 
 #[test]
-fn launch_config_parses_command_and_json_argument_overrides() {
-    let config = launch_config_from_overrides(
-        PathBuf::from("/tmp"),
-        Some("custom-acp"),
-        Some(r#"["--mode","test"]"#),
-    )
-    .unwrap();
-
-    assert_eq!(config.executable, PathBuf::from("custom-acp"));
-    assert_eq!(config.args, vec!["--mode".to_string(), "test".to_string()]);
-}
-
-#[test]
-fn launch_config_rejects_non_string_json_arguments() {
-    let error = launch_config_from_overrides(PathBuf::from("/tmp"), None, Some(r#"["valid", 42]"#))
-        .unwrap_err();
-
+fn launch_config_rejects_changed_or_empty_executables() {
+    let agent_id = AcpAgentId::new("codex");
+    let changed = AcpAgentLaunchSettings {
+        executable: PathBuf::from("changed-acp"),
+        args: Vec::new(),
+    };
     assert!(
-        error
-            .to_string()
-            .contains("WARP_ACP_ARGS_JSON must be a JSON array of strings")
+        approved_launch_config(
+            PathBuf::from("/tmp"),
+            &agent_id,
+            AcpSessionStart::New,
+            &changed,
+            Some(&AcpAgentConfig::codex().launch_fingerprint()),
+        )
+        .is_err()
+    );
+
+    let empty = AcpAgentLaunchSettings {
+        executable: PathBuf::new(),
+        args: Vec::new(),
+    };
+    assert!(
+        approved_launch_config(
+            PathBuf::from("/tmp"),
+            &agent_id,
+            AcpSessionStart::New,
+            &empty,
+            None,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("must not be empty")
     );
 }
 

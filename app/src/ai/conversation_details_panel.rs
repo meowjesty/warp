@@ -36,7 +36,7 @@ use crate::ai::agent::conversation::AIAgentHarness;
 use crate::ai::agent::conversation::{
     AIConversation, AIConversationId, ConversationStatus, StatusColorStyle,
 };
-use crate::ai::agent_conversations_model::entry::PrincipalType;
+use crate::ai::agent_conversations_model::entry::{AgentConversationProvenance, PrincipalType};
 use crate::ai::agent_conversations_model::{
     AgentConversationEntry, AgentRunDisplayStatus, TaskFetchError,
 };
@@ -47,6 +47,7 @@ use crate::ai::agent_management::telemetry::{AgentManagementTelemetryEvent, Open
 use crate::ai::ambient_agents::task::TaskPrincipalInfo;
 use crate::ai::ambient_agents::{AmbientAgentTaskId, cancel_task_with_toast};
 use crate::ai::artifacts::{Artifact, ArtifactButtonsRow, ArtifactButtonsRowEvent};
+use crate::ai::backend::PersistedAgentBackendIdentity;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::cloud_environments::{AmbientAgentEnvironment, CloudAmbientAgentEnvironment};
 use crate::ai::harness_availability::HarnessAvailabilityModel;
@@ -248,6 +249,8 @@ pub struct ConversationDetailsData {
     skill_spec: Option<SkillSpec>,
     /// Execution harness for this conversation/task.
     harness: Option<Harness>,
+    /// Local backend identity, when the conversation did not use Warp's hosted backend.
+    backend_label: Option<String>,
     /// Error details displayed when the API call to fetch run data failed.
     fetch_error: Option<TaskFetchError>,
 }
@@ -335,10 +338,21 @@ impl ConversationDetailsData {
             .as_ref()
             .map(|id| ServerConversationToken::new(id.clone()).conversation_link());
 
-        let harness = conversation
-            .server_metadata()
-            .map(|m| Harness::from(m.harness))
-            .or(Some(Harness::Oz));
+        let (credits, harness, backend_label) = match conversation.backend_identity() {
+            PersistedAgentBackendIdentity::WarpHosted => (
+                Some(conversation.credits_spent()),
+                conversation
+                    .server_metadata()
+                    .map(|m| Harness::from(m.harness))
+                    .or(Some(Harness::Oz)),
+                None,
+            ),
+            PersistedAgentBackendIdentity::Acp { agent_id, .. } => (
+                None,
+                None,
+                Some(format!("Local ACP ({})", agent_id.as_str())),
+            ),
+        };
 
         ConversationDetailsData {
             mode: PanelMode::Conversation {
@@ -353,7 +367,7 @@ impl ConversationDetailsData {
             creator,
             executor: None,
             created_at,
-            credits: Some(conversation.credits_spent()),
+            credits,
             run_time,
             artifacts: conversation.artifacts().to_vec(),
             open_action: None,
@@ -362,6 +376,7 @@ impl ConversationDetailsData {
             can_fork: conversation.backend_identity().is_warp_hosted(),
             skill_spec: None,
             harness,
+            backend_label,
             fetch_error: None,
         }
     }
@@ -427,6 +442,7 @@ impl ConversationDetailsData {
             can_fork: false,
             skill_spec,
             harness,
+            backend_label: None,
             fetch_error: None,
         }
     }
@@ -454,7 +470,16 @@ impl ConversationDetailsData {
         });
         let created_at = Some(entry.display.created_at.with_timezone(&Local));
         let source_prompt = entry.display.initial_query.clone();
-        let harness = entry.display.harness;
+        let (is_local_acp, harness, backend_label) = match &entry.provenance {
+            AgentConversationProvenance::LocalAcp { agent_id } => {
+                (true, None, Some(format!("Local ACP ({agent_id})")))
+            }
+            AgentConversationProvenance::LocalInteractive
+            | AgentConversationProvenance::AmbientRun
+            | AgentConversationProvenance::CloudSyncedConversation => {
+                (false, entry.display.harness, None)
+            }
+        };
 
         if let Some(task_id) = entry.identity.ambient_agent_task_id {
             let error_message = task.and_then(|task| {
@@ -500,6 +525,7 @@ impl ConversationDetailsData {
                 can_fork: false,
                 skill_spec,
                 harness,
+                backend_label,
                 fetch_error: None,
             };
         }
@@ -519,7 +545,11 @@ impl ConversationDetailsData {
             creator,
             executor: None,
             created_at,
-            credits: entry.display.request_usage,
+            credits: if is_local_acp {
+                None
+            } else {
+                entry.display.request_usage
+            },
             run_time: None,
             artifacts: entry.display.artifacts.clone(),
             open_action,
@@ -528,6 +558,7 @@ impl ConversationDetailsData {
             can_fork: entry.capabilities.can_fork_locally,
             skill_spec: None,
             harness,
+            backend_label,
             fetch_error: None,
         }
     }
@@ -560,6 +591,7 @@ impl ConversationDetailsData {
             can_fork: false,
             skill_spec: None,
             harness: None,
+            backend_label: None,
             fetch_error,
         }
     }
@@ -603,6 +635,7 @@ impl ConversationDetailsData {
             can_fork: true,
             skill_spec: None,
             harness,
+            backend_label: None,
             fetch_error: None,
         }
     }
@@ -1998,6 +2031,14 @@ impl View for ConversationDetailsPanel {
         if let Some(harness_section) = self.render_harness_section(appearance, app) {
             content.add_child(
                 Container::new(harness_section)
+                    .with_margin_bottom(FIELD_SPACING)
+                    .finish(),
+            );
+        }
+
+        if let Some(backend_label) = &self.data.backend_label {
+            content.add_child(
+                Container::new(self.render_simple_field("Backend", backend_label, appearance))
                     .with_margin_bottom(FIELD_SPACING)
                     .finish(),
             );

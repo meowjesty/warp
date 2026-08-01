@@ -34,6 +34,31 @@ use crate::settings::PrivacySettings;
 use crate::terminal::CLIAgent;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    settings_value::SettingsValue,
+)]
+#[serde(default)]
+pub struct AcpAgentLaunchSettings {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl Default for AcpAgentLaunchSettings {
+    fn default() -> Self {
+        Self {
+            executable: PathBuf::from("codex-acp"),
+            args: Vec::new(),
+        }
+    }
+}
+
 pub enum FocusedTerminalInfoEvent {
     TerminalInfoUpdated,
 }
@@ -1175,6 +1200,25 @@ define_settings_group!(AISettings, settings: [
         private: true,
         toml_path: "agents.local_agent.enabled",
         description: "Controls whether device-local Agent backends are enabled.",
+    },
+    codex_acp_launch_config: CodexAcpLaunchConfig {
+        type: AcpAgentLaunchSettings,
+        default: AcpAgentLaunchSettings::default(),
+        supported_platforms: SupportedPlatforms::DESKTOP,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::ALL,
+        private: false,
+        toml_path: "agents.acp.codex",
+        max_table_depth: 1,
+        description: "Configures the local Codex ACP executable and argument vector.",
+    },
+    confirmed_codex_acp_launch_config_hash: ConfirmedCodexAcpLaunchConfigHash {
+        type: Option<String>,
+        default: None,
+        supported_platforms: SupportedPlatforms::DESKTOP,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::ALL,
+        private: true,
     },
     // This field should not be referenced directly to lookup active AI enablement -- use the
     // `is_active_ai_enabled()` getter.

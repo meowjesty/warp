@@ -18,6 +18,28 @@ const STDERR_BUFFER_SIZE: usize = 8 * 1024;
 const MAX_PROTOCOL_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const PROCESS_ERROR_CODE: i32 = -32099;
 
+/// The non-launching result of resolving an ACP adapter executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpExecutableReadiness {
+    /// The executable passed the same resolution and file checks used at launch.
+    Ready { resolved_path: PathBuf },
+    /// No executable file could be securely resolved.
+    NotFound,
+}
+
+/// Checks whether an ACP adapter executable can be securely resolved without
+/// launching it.
+///
+/// Explicit paths must identify an executable file. Bare names are searched in
+/// the current process's `PATH`, ignoring relative entries. A `Ready` result is
+/// a point-in-time filesystem check; the launch path resolves and checks the
+/// executable again before spawning it.
+#[must_use]
+pub fn executable_readiness(executable: impl AsRef<Path>) -> AcpExecutableReadiness {
+    let path = env::var_os("PATH").unwrap_or_default();
+    executable_readiness_with_path(executable.as_ref(), &path)
+}
+
 struct CappedLines<R> {
     reader: R,
     buffer: Vec<u8>,
@@ -114,7 +136,10 @@ impl ProcessTransport {
         cwd: &Path,
         shutdown_grace: Duration,
     ) -> Result<Self, AcpError> {
-        let executable = resolve_executable(executable)?;
+        let executable = match executable_readiness(executable) {
+            AcpExecutableReadiness::Ready { resolved_path } => resolved_path,
+            AcpExecutableReadiness::NotFound => return Err(AcpError::launch()),
+        };
         let mut command = command::r#async::Command::new_with_process_group(executable);
         command.env_clear();
         for (name, value) in reviewed_environment() {
@@ -148,20 +173,24 @@ impl ProcessTransport {
     }
 }
 
-fn resolve_executable(executable: &Path) -> Result<PathBuf, AcpError> {
-    if executable.components().count() > 1 {
+fn executable_readiness_with_path(executable: &Path, path: &OsStr) -> AcpExecutableReadiness {
+    let resolved_path = if executable.components().count() > 1 {
         let resolved = if executable.is_absolute() {
             executable.to_path_buf()
+        } else if let Ok(resolved) = executable.canonicalize() {
+            resolved
         } else {
-            executable.canonicalize().map_err(|_| AcpError::launch())?
+            return AcpExecutableReadiness::NotFound;
         };
-        return is_executable_file(&resolved)
-            .then_some(resolved)
-            .ok_or_else(AcpError::launch);
-    }
+        is_executable_file(&resolved).then_some(resolved)
+    } else {
+        resolve_executable_in_path(executable, path)
+    };
 
-    let path = env::var_os("PATH").unwrap_or_default();
-    resolve_executable_in_path(executable, &path).ok_or_else(AcpError::launch)
+    match resolved_path {
+        Some(resolved_path) => AcpExecutableReadiness::Ready { resolved_path },
+        None => AcpExecutableReadiness::NotFound,
+    }
 }
 
 fn resolve_executable_in_path(executable: &Path, path: &OsStr) -> Option<PathBuf> {

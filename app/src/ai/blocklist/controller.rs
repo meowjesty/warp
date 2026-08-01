@@ -64,7 +64,7 @@ use crate::ai::ambient_agents::AmbientAgentTaskId;
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
 use crate::ai::backend::local_acp::{
     AcpSessionManager, AcpSessionRegistry, LocalAcpRequest, LocalAcpResponseStream,
-    LocalAcpResponseStreamEvent, ensure_local_acp_execution_approved,
+    LocalAcpResponseStreamEvent, approved_local_acp_launch_config,
 };
 use crate::ai::backend::{AgentBackend, AgentBackendAvailability, PersistedAgentBackendIdentity};
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
@@ -2683,7 +2683,6 @@ impl BlocklistAIController {
         is_queued_prompt: bool,
         ctx: &mut ModelContext<Self>,
     ) -> anyhow::Result<(AIConversationId, ResponseStreamId)> {
-        ensure_local_acp_execution_approved()?;
         let conversation_id = request_input.conversation_id;
         let prompt = request_input
             .all_inputs()
@@ -2734,6 +2733,8 @@ impl BlocklistAIController {
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(std::env::current_dir)?;
+        let launch_config =
+            approved_local_acp_launch_config(working_directory, &agent_id, session_start, ctx)?;
         let model_id = request_input.model_id.clone();
         let response_stream_id = ResponseStreamId::new();
 
@@ -2765,9 +2766,7 @@ impl BlocklistAIController {
                     id: response_stream_id.clone(),
                     conversation_id,
                     prompt,
-                    working_directory,
-                    agent_id,
-                    session_start,
+                    launch_config,
                 },
                 self.local_acp_sessions.clone(),
                 ctx,
@@ -3121,6 +3120,11 @@ impl BlocklistAIController {
                 AgentBackendEvent::PermissionRequested(request) => {
                     AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
                         manager.register_permission(conversation_id, request.clone(), ctx);
+                    });
+                }
+                AgentBackendEvent::ConfigOptionsUpdated(options) => {
+                    AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+                        manager.set_config_options(conversation_id, options.clone(), ctx);
                     });
                 }
                 AgentBackendEvent::UsageUpdated(usage) => {

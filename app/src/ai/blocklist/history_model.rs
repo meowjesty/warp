@@ -2625,11 +2625,13 @@ impl BlocklistAIHistoryModel {
 
     /// Returns whether a conversation can be shared.
     ///
-    /// A conversation can be shared if we have server metadata available
-    /// (either from a loaded conversation or from conversation metadata).
+    /// A conversation can be shared if it uses Warp's hosted backend and server metadata is
+    /// available (either from a loaded conversation or from conversation metadata).
     pub fn can_conversation_be_shared(&self, conversation_id: &AIConversationId) -> bool {
-        self.get_server_conversation_metadata(conversation_id)
-            .is_some()
+        self.can_conversation_be_forked(conversation_id)
+            && self
+                .get_server_conversation_metadata(conversation_id)
+                .is_some()
     }
 
     /// Returns whether Warp can preserve provider context when forking this conversation.
@@ -2641,6 +2643,11 @@ impl BlocklistAIHistoryModel {
                     .map(|metadata| metadata.backend_identity.is_warp_hosted())
             })
             .unwrap_or(true)
+    }
+
+    /// Returns whether a local conversation can be handed to Warp's hosted backend.
+    pub fn can_conversation_be_handed_off(&self, conversation_id: &AIConversationId) -> bool {
+        self.can_conversation_be_forked(conversation_id)
     }
 
     /// Returns the server conversation metadata, used by the sharing dialog.

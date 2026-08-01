@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use acp_client::{
     AcpConversationSession, AcpErrorKind, AcpFinishReason, AcpLaunchConfig, AcpPermissionDecision,
-    AcpPermissionOptionKind, AcpPlanPriority, AcpPlanStatus, AcpSessionStart, AcpTimeouts,
-    AcpToolKind, AcpToolStatus, AcpTurnEvent, AcpTurnEvents,
+    AcpPermissionOptionKind, AcpPlanPriority, AcpPlanStatus, AcpSessionConfigOptionCategory,
+    AcpSessionConfigOptionKind, AcpSessionConfigValue, AcpSessionStart, AcpTimeouts, AcpToolKind,
+    AcpToolStatus, AcpTurnEvent, AcpTurnEvents,
 };
 use command::blocking::Command;
 use serde_json::Value;
@@ -94,6 +95,39 @@ async fn new_session_exposes_opaque_session_id() {
         .expect("launch fixture actor");
 
     assert_eq!(session.session_id().as_deref(), Some("fixture-session"));
+    let options = session.config_options();
+    assert_eq!(options.len(), 2, "unknown option kinds must be skipped");
+    assert_eq!(options[0].id, "fixture-model");
+    assert_eq!(options[0].name, "Fixture model");
+    assert_eq!(
+        options[0].description.as_deref(),
+        Some("Model used by the deterministic fixture")
+    );
+    assert_eq!(
+        options[0].category,
+        Some(AcpSessionConfigOptionCategory::Model)
+    );
+    assert!(matches!(
+        &options[0].kind,
+        AcpSessionConfigOptionKind::Select {
+            current_value,
+            options,
+        } if current_value == "fixture-fast"
+            && options.len() == 2
+            && options[0].value == "fixture-fast"
+            && options[0].name == "Fixture Fast"
+            && options[0].description.as_deref() == Some("Fast fixture model")
+    ));
+    assert_eq!(
+        options[1].category,
+        Some(AcpSessionConfigOptionCategory::Other("_fixture".to_owned()))
+    );
+    assert!(matches!(
+        options[1].kind,
+        AcpSessionConfigOptionKind::Boolean {
+            current_value: false
+        }
+    ));
 
     session.shutdown().await.expect("shut down fixture actor");
 }
@@ -109,6 +143,124 @@ async fn loads_existing_session_without_creating_a_new_one() {
         .expect("load fixture session");
 
     assert_eq!(session.session_id().as_deref(), Some("fixture-session"));
+    assert_eq!(session.config_options().len(), 2);
+    assert!(matches!(
+        &session.config_options()[0].kind,
+        AcpSessionConfigOptionKind::Select { current_value, .. }
+            if current_value == "fixture-fast"
+    ));
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn config_option_update_emits_ordered_event_and_replaces_snapshot() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+    let events = collect_turn(
+        session
+            .prompt("send config update")
+            .await
+            .expect("send configuration update prompt"),
+    )
+    .await;
+
+    assert_eq!(
+        events.iter().map(event_kind).collect::<Vec<_>>(),
+        vec!["reasoning", "config", "text", "finished"]
+    );
+    let updated = events
+        .iter()
+        .find_map(|event| match event {
+            AcpTurnEvent::ConfigOptionsUpdated(options) => Some(options),
+            _ => None,
+        })
+        .expect("configuration update event");
+    assert!(matches!(
+        &updated[0].kind,
+        AcpSessionConfigOptionKind::Select { current_value, .. }
+            if current_value == "fixture-smart"
+    ));
+    assert!(matches!(
+        &updated[1].kind,
+        AcpSessionConfigOptionKind::Boolean {
+            current_value: true
+        }
+    ));
+    assert_eq!(session.config_options().as_slice(), updated.as_slice());
+
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn sets_exact_select_and_boolean_config_options() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+
+    session
+        .set_config_option(
+            "fixture-model",
+            AcpSessionConfigValue::Select("fixture-smart".to_owned()),
+        )
+        .await
+        .expect("set exact advertised select value");
+    assert!(matches!(
+        &session.config_options()[0].kind,
+        AcpSessionConfigOptionKind::Select { current_value, .. }
+            if current_value == "fixture-smart"
+    ));
+
+    session
+        .set_config_option("fixture-thinking", AcpSessionConfigValue::Boolean(true))
+        .await
+        .expect("set exact advertised boolean value");
+    assert!(matches!(
+        &session.config_options()[1].kind,
+        AcpSessionConfigOptionKind::Boolean {
+            current_value: true
+        }
+    ));
+
+    session.shutdown().await.expect("shut down fixture actor");
+}
+
+#[tokio::test]
+async fn rejects_invalid_config_ids_and_values_without_sending_them() {
+    let session = AcpConversationSession::launch(fixture_config(&[]))
+        .await
+        .expect("launch fixture actor");
+    let initial = session.config_options();
+
+    let unknown_id = session
+        .set_config_option(
+            "not-advertised",
+            AcpSessionConfigValue::Select("fixture-smart".to_owned()),
+        )
+        .await
+        .expect_err("unknown configuration ID must be rejected");
+    assert_eq!(unknown_id.kind, AcpErrorKind::InvalidConfiguration);
+
+    let unknown_value = session
+        .set_config_option(
+            "fixture-model",
+            AcpSessionConfigValue::Select("not-advertised".to_owned()),
+        )
+        .await
+        .expect_err("unknown select value must be rejected");
+    assert_eq!(unknown_value.kind, AcpErrorKind::InvalidConfiguration);
+
+    let wrong_kind = session
+        .set_config_option("fixture-model", AcpSessionConfigValue::Boolean(true))
+        .await
+        .expect_err("wrong configuration value kind must be rejected");
+    assert_eq!(wrong_kind.kind, AcpErrorKind::InvalidConfiguration);
+    assert_eq!(session.config_options(), initial);
+
+    session
+        .set_config_option("fixture-thinking", AcpSessionConfigValue::Boolean(true))
+        .await
+        .expect("actor remains usable after rejected values");
     session.shutdown().await.expect("shut down fixture actor");
 }
 
@@ -559,6 +711,7 @@ fn event_kind(event: &AcpTurnEvent) -> &'static str {
         AcpTurnEvent::PlanUpdated(_) => "plan",
         AcpTurnEvent::ToolCallUpdated(_) => "tool",
         AcpTurnEvent::PermissionRequested(_) => "permission",
+        AcpTurnEvent::ConfigOptionsUpdated(_) => "config",
         AcpTurnEvent::UsageUpdated(_) => "usage",
         AcpTurnEvent::Finished(_) => "finished",
         AcpTurnEvent::Failed(_) => "failed",

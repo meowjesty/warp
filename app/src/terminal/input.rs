@@ -156,6 +156,7 @@ use crate::ai::agent_conversations_model::{
 };
 use crate::ai::ambient_agents::telemetry::HandoffEntryPoint;
 use crate::ai::attachment_utils::MAX_ATTACHMENT_SIZE_BYTES;
+use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel};
 use crate::ai::block_context::BlockContext;
 use crate::ai::blocklist::agent_view::shortcuts::AgentShortcutViewModel;
 use crate::ai::blocklist::agent_view::{
@@ -5396,6 +5397,19 @@ impl Input {
         initial_tab: InlineModelSelectorTab,
         ctx: &mut ViewContext<Self>,
     ) {
+        let uses_local_acp = BlocklistAIHistoryModel::as_ref(ctx)
+            .active_conversation(self.terminal_view_id)
+            .map(|conversation| !conversation.backend_identity().is_warp_hosted())
+            .unwrap_or_else(|| {
+                matches!(
+                    AgentBackendSelectionModel::selected_or_default(ctx),
+                    AgentBackend::Acp(_)
+                )
+            });
+        if uses_local_acp {
+            return;
+        }
+
         self.close_overlays(false, ctx);
         let has_input = !self.editor.as_ref(ctx).buffer_text(ctx).is_empty();
         let should_clear_prompt_for_search =

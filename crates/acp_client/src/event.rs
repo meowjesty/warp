@@ -6,6 +6,7 @@ pub enum AcpTurnEvent {
     PlanUpdated(AcpPlan),
     ToolCallUpdated(AcpToolCallUpdate),
     PermissionRequested(AcpPermissionRequest),
+    ConfigOptionsUpdated(Vec<AcpSessionConfigOption>),
     UsageUpdated(AcpUsage),
     Finished(AcpFinishReason),
     Failed(AcpTurnFailure),
@@ -46,6 +47,52 @@ pub enum AcpPermissionOptionKind {
 pub enum AcpPermissionDecision {
     Selected { option_id: String },
     Cancelled,
+}
+
+/// A normalized session configuration option advertised by an ACP agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpSessionConfigOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<AcpSessionConfigOptionCategory>,
+    pub kind: AcpSessionConfigOptionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpSessionConfigOptionCategory {
+    Mode,
+    Model,
+    ModelConfig,
+    ThoughtLevel,
+    Other(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpSessionConfigOptionKind {
+    Select {
+        current_value: String,
+        options: Vec<AcpSessionConfigSelectOption>,
+    },
+    Boolean {
+        current_value: bool,
+    },
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpSessionConfigSelectOption {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// An exact value to apply to an advertised session configuration option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpSessionConfigValue {
+    Select(String),
+    Boolean(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

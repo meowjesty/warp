@@ -80,6 +80,7 @@ async fn run_turn(session: &AcpSessionHandle, prompt: String) -> Result<TurnSumm
                     .await
                     .context("cancel ACP permission request")?;
             }
+            AcpTurnEvent::ConfigOptionsUpdated(_) => summary.config_option_updates += 1,
             AcpTurnEvent::UsageUpdated(_) => summary.usage_updates += 1,
             AcpTurnEvent::Finished(reason) => {
                 summary.finish_reason = Some(finish_reason_name(reason));
@@ -113,6 +114,7 @@ struct TurnSummary {
     plan_updates: usize,
     tool_updates: usize,
     permission_requests: usize,
+    config_option_updates: usize,
     usage_updates: usize,
     finish_reason: Option<&'static str>,
 }

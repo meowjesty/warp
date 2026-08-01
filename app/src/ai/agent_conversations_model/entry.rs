@@ -14,6 +14,7 @@ use crate::ai::agent::api::ServerConversationToken;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::ambient_agents::{AgentSource, AmbientAgentTask, AmbientAgentTaskId};
 use crate::ai::artifacts::Artifact;
+use crate::ai::backend::PersistedAgentBackendIdentity;
 use crate::ai::blocklist::history_model::{AIConversationMetadata, BlocklistAIHistoryModel};
 use crate::ai::conversation_navigation::ConversationNavigationData;
 use crate::auth::{AuthStateProvider, UserUid};
@@ -141,6 +142,7 @@ pub struct AgentConversationPrincipal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentConversationProvenance {
     LocalInteractive,
+    LocalAcp { agent_id: String },
     AmbientRun,
     CloudSyncedConversation,
 }
@@ -596,10 +598,26 @@ fn entry_for_conversation_parts(
             history_model,
         )
         .is_some();
-    let provenance = if has_cloud_data {
-        AgentConversationProvenance::CloudSyncedConversation
-    } else {
-        AgentConversationProvenance::LocalInteractive
+    let local_acp_agent_id = history_model
+        .conversation(&conversation_id)
+        .and_then(|conversation| match conversation.backend_identity() {
+            PersistedAgentBackendIdentity::Acp { agent_id, .. } => {
+                Some(agent_id.as_str().to_string())
+            }
+            PersistedAgentBackendIdentity::WarpHosted => None,
+        })
+        .or_else(|| {
+            conversation_metadata.and_then(|metadata| match &metadata.backend_identity {
+                PersistedAgentBackendIdentity::Acp { agent_id, .. } => {
+                    Some(agent_id.as_str().to_string())
+                }
+                PersistedAgentBackendIdentity::WarpHosted => None,
+            })
+        });
+    let provenance = match local_acp_agent_id {
+        Some(agent_id) => AgentConversationProvenance::LocalAcp { agent_id },
+        None if has_cloud_data => AgentConversationProvenance::CloudSyncedConversation,
+        None => AgentConversationProvenance::LocalInteractive,
     };
 
     AgentConversationEntry {

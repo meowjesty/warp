@@ -8,8 +8,10 @@ use agent_client_protocol::schema::v1::{
     CancelNotification, ClientRequest, ContentBlock, ErrorCode, ExtRequest, Implementation,
     InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
     PlanEntryPriority, PlanEntryStatus, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, TextContent, ToolCall, ToolCallContent,
     ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{Agent, ConnectionTo};
@@ -22,8 +24,10 @@ use crate::error::AcpErrorKind;
 use crate::event::{
     AcpContentDelta, AcpCost, AcpFinishReason, AcpPermissionDecision, AcpPermissionOption,
     AcpPermissionOptionKind, AcpPermissionRequest, AcpPermissionRequestId, AcpPlan, AcpPlanEntry,
-    AcpPlanPriority, AcpPlanStatus, AcpToolCallUpdate, AcpToolContent, AcpToolKind,
-    AcpToolLocation, AcpToolStatus, AcpTurnEvent, AcpTurnFailure, AcpUsage,
+    AcpPlanPriority, AcpPlanStatus, AcpSessionConfigOption, AcpSessionConfigOptionCategory,
+    AcpSessionConfigOptionKind, AcpSessionConfigSelectOption, AcpSessionConfigValue,
+    AcpToolCallUpdate, AcpToolContent, AcpToolKind, AcpToolLocation, AcpToolStatus, AcpTurnEvent,
+    AcpTurnFailure, AcpUsage,
 };
 use crate::process::{PROCESS_ERROR_CODE, ProcessTransport};
 
@@ -353,6 +357,33 @@ impl AcpSessionHandle {
             .clone()
     }
 
+    /// Returns the latest complete session configuration snapshot.
+    pub fn config_options(&self) -> Vec<AcpSessionConfigOption> {
+        self.shared
+            .lock()
+            .expect("ACP session state mutex poisoned")
+            .config_options
+            .clone()
+    }
+
+    /// Sets an exact value advertised by the current configuration snapshot.
+    pub async fn set_config_option(
+        &self,
+        config_id: impl Into<String>,
+        value: AcpSessionConfigValue,
+    ) -> Result<(), AcpError> {
+        let (response_tx, response_rx) = async_channel::bounded(1);
+        self.commands
+            .send(Command::SetConfigOption {
+                config_id: config_id.into(),
+                value,
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| AcpError::closed())?;
+        response_rx.recv().await.map_err(|_| AcpError::closed())?
+    }
+
     pub async fn prompt(&self, prompt: impl Into<String>) -> Result<AcpTurnEvents, AcpError> {
         let (permissions_tx, permissions_rx) = async_channel::bounded(COMMAND_CHANNEL_CAPACITY);
         let (updates_tx, updates_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
@@ -432,6 +463,11 @@ impl AcpSessionHandle {
 }
 
 enum Command {
+    SetConfigOption {
+        config_id: String,
+        value: AcpSessionConfigValue,
+        response: async_channel::Sender<Result<(), AcpError>>,
+    },
     Prompt {
         prompt: String,
         permissions: async_channel::Sender<SequencedTurnEvent>,
@@ -464,6 +500,7 @@ struct PendingPermission {
 #[derive(Default)]
 struct SharedState {
     session_id: Option<String>,
+    config_options: Vec<AcpSessionConfigOption>,
     active: Option<ActiveTurn>,
     next_permission_request_id: u64,
     next_turn_event_sequence: u64,
@@ -591,9 +628,9 @@ async fn run_connection(
         .await?;
     }
 
-    let session_id = match &config.session_start {
+    let (session_id, config_options) = match &config.session_start {
         AcpSessionStart::New => {
-            with_timeout(
+            let response = with_timeout(
                 connection
                     .send_request(NewSessionRequest::new(cwd))
                     .block_task(),
@@ -603,15 +640,18 @@ async fn run_connection(
                 &termination,
                 &shared,
             )
-            .await?
-            .session_id
+            .await?;
+            (
+                response.session_id,
+                response.config_options.unwrap_or_default(),
+            )
         }
         AcpSessionStart::Load(session_id) => {
             if !initialize.agent_capabilities.load_session {
                 return Err(AcpError::load_session_unsupported());
             }
             let session_id: SessionId = session_id.clone().into();
-            with_timeout(
+            let response = with_timeout(
                 connection
                     .send_request(LoadSessionRequest::new(session_id.clone(), cwd))
                     .block_task(),
@@ -622,13 +662,14 @@ async fn run_connection(
                 &shared,
             )
             .await?;
-            session_id
+            (session_id, response.config_options.unwrap_or_default())
         }
     };
-    shared
-        .lock()
-        .expect("ACP session state mutex poisoned")
-        .session_id = Some(session_id.to_string());
+    {
+        let mut shared = shared.lock().expect("ACP session state mutex poisoned");
+        shared.session_id = Some(session_id.to_string());
+        shared.config_options = normalize_config_options(config_options);
+    }
     let _ = ready.send(Ok(())).await;
     let controls = ControlReceivers {
         commands: &commands,
@@ -642,6 +683,34 @@ async fn run_connection(
         futures::pin_mut!(termination_request);
         futures::select! {
             command = command => match command.map_err(|_| AcpError::closed())? {
+                Command::SetConfigOption {
+                    config_id,
+                    value,
+                    response,
+                } => {
+                    let result = set_config_option(
+                        connection,
+                        session_id.clone(),
+                        config_id,
+                        value,
+                        config.timeouts.new_session,
+                        &termination,
+                        &shared,
+                    )
+                    .await;
+                    let should_terminate = result.as_ref().is_err_and(|error| {
+                        error.kind == AcpErrorKind::Closed
+                            && shared
+                                .lock()
+                                .expect("ACP session state mutex poisoned")
+                                .termination_ack
+                                .is_some()
+                    });
+                    let _ = response.send(result).await;
+                    if should_terminate {
+                        return Ok(());
+                    }
+                }
                 Command::Prompt {
                     prompt,
                     permissions,
@@ -749,6 +818,85 @@ async fn check_authentication(
     }
 }
 
+async fn set_config_option(
+    connection: &ConnectionTo<Agent>,
+    session_id: SessionId,
+    config_id: String,
+    value: AcpSessionConfigValue,
+    timeout: Duration,
+    termination: &async_channel::Receiver<TerminationRequest>,
+    shared: &Arc<Mutex<SharedState>>,
+) -> Result<(), AcpError> {
+    let protocol_value = {
+        let shared = shared.lock().expect("ACP session state mutex poisoned");
+        validate_config_option_value(&shared.config_options, &config_id, value)?
+    };
+    let response = with_timeout(
+        connection
+            .send_request(SetSessionConfigOptionRequest::new(
+                session_id,
+                config_id,
+                protocol_value,
+            ))
+            .block_task(),
+        timeout,
+        AcpError::timeout("session configuration update"),
+        AcpError::new(
+            AcpErrorKind::Protocol,
+            "failed to set the ACP session configuration option",
+        ),
+        termination,
+        shared,
+    )
+    .await?;
+    shared
+        .lock()
+        .expect("ACP session state mutex poisoned")
+        .config_options = normalize_config_options(response.config_options);
+    Ok(())
+}
+
+fn validate_config_option_value(
+    options: &[AcpSessionConfigOption],
+    config_id: &str,
+    value: AcpSessionConfigValue,
+) -> Result<SessionConfigOptionValue, AcpError> {
+    let option = options
+        .iter()
+        .find(|option| option.id == config_id)
+        .ok_or_else(|| {
+            AcpError::invalid_configuration(
+                "the selected ACP session configuration option was not advertised",
+            )
+        })?;
+
+    match (&option.kind, value) {
+        (
+            AcpSessionConfigOptionKind::Select { options, .. },
+            AcpSessionConfigValue::Select(value),
+        ) if options.iter().any(|option| option.value == value) => {
+            Ok(SessionConfigOptionValue::value_id(value))
+        }
+        (AcpSessionConfigOptionKind::Boolean { .. }, AcpSessionConfigValue::Boolean(value)) => {
+            Ok(SessionConfigOptionValue::boolean(value))
+        }
+        (AcpSessionConfigOptionKind::Select { .. }, AcpSessionConfigValue::Select(_)) => {
+            Err(AcpError::invalid_configuration(
+                "the selected ACP session configuration value was not advertised",
+            ))
+        }
+        (AcpSessionConfigOptionKind::Select { .. }, AcpSessionConfigValue::Boolean(_))
+        | (AcpSessionConfigOptionKind::Boolean { .. }, AcpSessionConfigValue::Select(_)) => {
+            Err(AcpError::invalid_configuration(
+                "the ACP session configuration value has the wrong kind",
+            ))
+        }
+        (AcpSessionConfigOptionKind::Unknown, _) => Err(AcpError::invalid_configuration(
+            "the ACP session configuration option kind is unsupported",
+        )),
+    }
+}
+
 enum PromptControl {
     Continue,
     Terminate,
@@ -802,6 +950,9 @@ async fn run_prompt(
                 match command {
                     Ok(Command::Prompt { accepted, .. }) => {
                         let _ = accepted.send(Err(AcpError::busy())).await;
+                    }
+                    Ok(Command::SetConfigOption { response, .. }) => {
+                        let _ = response.send(Err(AcpError::busy())).await;
                     }
                     Err(_) => {
                         let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
@@ -917,18 +1068,25 @@ fn cancel_pending_permissions(shared: &mut SharedState) {
 
 async fn route_notification(notification: SessionNotification, shared: &Arc<Mutex<SharedState>>) {
     let mut shared = shared.lock().expect("ACP session state mutex poisoned");
-    let Some(route) = shared.active.as_ref().cloned() else {
-        return;
-    };
-    if route.session_id != notification.session_id.to_string()
-        || shared.event_stream_closed
-        || shared.event_overflowed
-    {
+    let notification_session_id = notification.session_id.to_string();
+    if shared.session_id.as_deref() != Some(notification_session_id.as_str()) {
         return;
     }
     let Some(event) = normalize_update(notification.update) else {
         return;
     };
+    if let AcpTurnEvent::ConfigOptionsUpdated(options) = &event {
+        shared.config_options.clone_from(options);
+    }
+    let Some(route) = shared.active.as_ref().cloned() else {
+        return;
+    };
+    if route.session_id != notification_session_id
+        || shared.event_stream_closed
+        || shared.event_overflowed
+    {
+        return;
+    }
     let event = SequencedTurnEvent {
         sequence: shared.next_turn_event_sequence,
         event,
@@ -1004,6 +1162,60 @@ async fn with_timeout<T>(
     }
 }
 
+fn normalize_config_options(options: Vec<SessionConfigOption>) -> Vec<AcpSessionConfigOption> {
+    options.into_iter().map(normalize_config_option).collect()
+}
+
+fn normalize_config_option(option: SessionConfigOption) -> AcpSessionConfigOption {
+    AcpSessionConfigOption {
+        id: option.id.to_string(),
+        name: option.name,
+        description: option.description,
+        category: option.category.map(|category| match category {
+            SessionConfigOptionCategory::Mode => AcpSessionConfigOptionCategory::Mode,
+            SessionConfigOptionCategory::Model => AcpSessionConfigOptionCategory::Model,
+            SessionConfigOptionCategory::ModelConfig => AcpSessionConfigOptionCategory::ModelConfig,
+            SessionConfigOptionCategory::ThoughtLevel => {
+                AcpSessionConfigOptionCategory::ThoughtLevel
+            }
+            SessionConfigOptionCategory::Other(category) => {
+                AcpSessionConfigOptionCategory::Other(category)
+            }
+            _ => AcpSessionConfigOptionCategory::Unknown,
+        }),
+        kind: match option.kind {
+            SessionConfigKind::Select(select) => AcpSessionConfigOptionKind::Select {
+                current_value: select.current_value.to_string(),
+                options: normalize_select_options(select.options),
+            },
+            SessionConfigKind::Boolean(boolean) => AcpSessionConfigOptionKind::Boolean {
+                current_value: boolean.current_value,
+            },
+            _ => AcpSessionConfigOptionKind::Unknown,
+        },
+    }
+}
+
+fn normalize_select_options(
+    options: SessionConfigSelectOptions,
+) -> Vec<AcpSessionConfigSelectOption> {
+    let options = match options {
+        SessionConfigSelectOptions::Ungrouped(options) => options,
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.into_iter().flat_map(|group| group.options).collect()
+        }
+        _ => Vec::new(),
+    };
+    options
+        .into_iter()
+        .map(|option| AcpSessionConfigSelectOption {
+            value: option.value.to_string(),
+            name: option.name,
+            description: option.description,
+        })
+        .collect()
+}
+
 fn normalize_update(update: SessionUpdate) -> Option<AcpTurnEvent> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => {
@@ -1039,6 +1251,9 @@ fn normalize_update(update: SessionUpdate) -> Option<AcpTurnEvent> {
         SessionUpdate::ToolCallUpdate(update) => Some(AcpTurnEvent::ToolCallUpdated(
             normalize_tool_call_update(update),
         )),
+        SessionUpdate::ConfigOptionUpdate(update) => Some(AcpTurnEvent::ConfigOptionsUpdated(
+            normalize_config_options(update.config_options),
+        )),
         SessionUpdate::UsageUpdate(usage) => Some(AcpTurnEvent::UsageUpdated(AcpUsage {
             used_tokens: usage.used,
             context_window_tokens: usage.size,
@@ -1050,7 +1265,6 @@ fn normalize_update(update: SessionUpdate) -> Option<AcpTurnEvent> {
         SessionUpdate::UserMessageChunk(_)
         | SessionUpdate::AvailableCommandsUpdate(_)
         | SessionUpdate::CurrentModeUpdate(_)
-        | SessionUpdate::ConfigOptionUpdate(_)
         | SessionUpdate::SessionInfoUpdate(_) => None,
         _ => None,
     }
