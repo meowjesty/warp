@@ -81,6 +81,8 @@ use crate::ai::blocklist::block::{
     ImportedCommentGroup, RequestedEdit, TextLocation, TodoListElementState,
 };
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::blocklist::inline_action::acp_permission::AcpPermissionView;
 use crate::ai::blocklist::inline_action::ask_user_question_view::AskUserQuestionView;
 use crate::ai::blocklist::inline_action::aws_bedrock_credentials_error::AwsBedrockCredentialsErrorView;
 use crate::ai::blocklist::inline_action::create_or_edit_document::CreateOrEditDocumentAction;
@@ -156,6 +158,8 @@ pub(crate) struct Props<'a> {
     pub(crate) secret_redaction_state: &'a SecretRedactionState,
     pub(super) requested_commands: &'a HashMap<AIAgentActionId, RequestedCommand>,
     pub(super) requested_mcp_tools: &'a HashMap<AIAgentActionId, RequestedCommand>,
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    pub(super) acp_permission_views: &'a HashMap<String, ViewHandle<AcpPermissionView>>,
     pub(super) requested_edits: &'a IndexMap<AIAgentActionId, RequestedEdit>,
     pub(super) unit_test_suggestions:
         &'a HashMap<AIAgentActionId, ViewHandle<SuggestedUnitTestsView>>,
@@ -386,6 +390,17 @@ pub(super) fn render(props: Props, app: &AppContext) -> Box<dyn Element> {
                             output_items.add_child(
                                 text_sections.with_agent_output_item_spacing(app).finish(),
                             );
+                            #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+                            if let Some(permission_view) =
+                                props.acp_permission_views.get(&*output_message.id)
+                            {
+                                output_items.add_child(
+                                    ChildView::new(permission_view)
+                                        .finish()
+                                        .with_agent_output_item_spacing(app)
+                                        .finish(),
+                                );
+                            }
                             has_rendered_first_text_section = true;
                         }
                         AIAgentOutputMessageType::Reasoning {
@@ -3604,7 +3619,14 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
     }
 
     #[cfg(not(target_family = "wasm"))]
-    if !props.is_conversation_transcript_viewer {
+    if !props.is_conversation_transcript_viewer
+        && props
+            .model
+            .conversation_id(app)
+            .is_none_or(|conversation_id| {
+                BlocklistAIHistoryModel::as_ref(app).can_conversation_be_forked(&conversation_id)
+            })
+    {
         let fork_button_tooltip = fork_button_action(
             props.model.conversation_id(app),
             props.is_cloud_agent_context,

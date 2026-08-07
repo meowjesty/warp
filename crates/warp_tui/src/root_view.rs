@@ -1,4 +1,4 @@
-//! [`RootTuiView`]: the login-gated root view of the `warp-tui` front-end.
+//! [`RootTuiView`]: the local-first root view of the `warp-tui` front-end.
 
 use warp::{TuiLoginModel, TuiLoginPhase};
 use warpui::SingletonEntity as _;
@@ -19,9 +19,9 @@ pub enum RootTuiAction {
     ExitApp,
 }
 
-/// Whether the root is presenting authentication or the live session container.
+/// Whether the root is presenting an explicit hosted login or the local session container.
 enum RootTuiState {
-    Auth,
+    HostedLogin,
     Terminal,
 }
 
@@ -41,22 +41,25 @@ pub fn init(app: &mut AppContext) {
 }
 
 impl RootTuiView {
-    /// Creates the login-gated root view.
+    /// Creates a root that immediately projects the focused local session.
     pub(crate) fn new() -> Self {
         Self {
-            state: RootTuiState::Auth,
+            state: RootTuiState::Terminal,
         }
     }
 
-    /// Transitions from the authentication gate to the live session container.
+    /// Shows and focuses the live local session container.
     pub(crate) fn show_terminal(&mut self, ctx: &mut ViewContext<Self>) {
         self.state = RootTuiState::Terminal;
+        if let Some(view) = self.focused_session_view(ctx) {
+            view.activate(ctx);
+        }
         ctx.notify();
     }
 
-    /// Returns to the authentication gate after the current user logs out.
+    /// Shows the placeholder for an explicitly requested hosted login.
     pub(crate) fn show_auth(&mut self, ctx: &mut ViewContext<Self>) {
-        self.state = RootTuiState::Auth;
+        self.state = RootTuiState::HostedLogin;
         ctx.focus_self();
         ctx.notify();
     }
@@ -83,7 +86,7 @@ impl TuiView for RootTuiView {
 
     fn child_view_ids(&self, ctx: &AppContext) -> Vec<EntityId> {
         match self.state {
-            RootTuiState::Auth => Vec::new(),
+            RootTuiState::HostedLogin => Vec::new(),
             RootTuiState::Terminal => self
                 .focused_session_view(ctx)
                 .map(|view| vec![view.id()])
@@ -93,8 +96,8 @@ impl TuiView for RootTuiView {
 
     fn render(&self, ctx: &AppContext) -> Box<dyn TuiElement> {
         match self.state {
-            RootTuiState::Auth => match TuiLoginModel::as_ref(ctx).phase() {
-                TuiLoginPhase::LoggedIn => terminal_starting(),
+            RootTuiState::HostedLogin => match TuiLoginModel::as_ref(ctx).phase() {
+                TuiLoginPhase::LoggedOut | TuiLoginPhase::LoggedIn => terminal_starting(),
                 TuiLoginPhase::AwaitingLogin {
                     verification_uri,
                     user_code,

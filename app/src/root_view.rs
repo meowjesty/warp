@@ -39,6 +39,7 @@ use warpui::{
 
 use crate::ai::AIRequestUsageModel;
 use crate::ai::agent::api::ServerConversationToken;
+use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendAvailability};
 use crate::ai::blocklist::SerializedBlockListItem;
 use crate::ai::llms::{LLMPreferences, LLMPreferencesEvent};
 use crate::ai::onboarding::{build_onboarding_models, current_onboarding_auth_state};
@@ -586,15 +587,23 @@ fn open_launch_config(arg: &OpenLaunchConfigArg, ctx: &mut AppContext) {
     );
 }
 
+fn should_mount_logged_out_workspace(
+    should_show_pre_login_onboarding: bool,
+    local_backend_availability: AgentBackendAvailability,
+) -> bool {
+    !should_show_pre_login_onboarding
+        && local_backend_availability == AgentBackendAvailability::LocalAvailable
+}
+
 fn requires_post_onboarding_login(
     is_logged_in: bool,
-    ai_enabled: bool,
+    warp_hosted_selected: bool,
     warp_drive_enabled: bool,
 ) -> bool {
     !is_logged_in
+        && (warp_hosted_selected || warp_drive_enabled)
         && (FeatureFlag::AccountFirstOnboarding.is_enabled()
-            || ((ai_enabled || warp_drive_enabled)
-                && FeatureFlag::OpenWarpNewSettingsModes.is_enabled()))
+            || FeatureFlag::OpenWarpNewSettingsModes.is_enabled())
 }
 /// Replaces the settings and tutorial snapshots consumed when post-auth
 /// onboarding eventually completes.
@@ -1865,10 +1874,9 @@ impl RootView {
                     let should_show_pre_login_onboarding = pre_login_onboarding_enabled
                         && FeatureFlag::AgentOnboarding.is_enabled()
                         && !has_completed_local_onboarding;
-                    if FeatureFlag::ForceLogin.is_enabled() {
-                        // ForceLogin is true for Preview
-                        AuthOnboardingState::Auth(workspace_args.into())
-                    } else if should_show_pre_login_onboarding {
+                    let local_backend_availability =
+                        AgentBackend::Acp(AcpAgentConfig::codex().id).availability(ctx);
+                    if should_show_pre_login_onboarding {
                         let workspace_args_box: Box<WorkspaceArgs> = workspace_args.into();
                         let onboarding_view = Self::create_agent_onboarding_view(ctx);
                         onboarding_view.update(ctx, |view, ctx| {
@@ -1878,9 +1886,13 @@ impl RootView {
                             onboarding_view,
                             target: AuthOnboardingTarget::Workspace(workspace_args_box),
                         }
-                    } else if FeatureFlag::SkipFirebaseAnonymousUser.is_enabled() {
-                        // When SkipFirebaseAnonymousUser is enabled, skip the login screen
-                        // entirely and go directly into the workspace.
+                    } else if should_mount_logged_out_workspace(
+                        should_show_pre_login_onboarding,
+                        local_backend_availability,
+                    ) {
+                        // Native terminals and local Agent backends are device-local and do not
+                        // require Warp authentication. Hosted features request login at their
+                        // own action boundaries.
                         AuthOnboardingState::Terminal(workspace_args.create_workspace(ctx))
                     } else {
                         AuthOnboardingState::Auth(workspace_args.into())
@@ -2048,7 +2060,7 @@ impl RootView {
         }
     }
 
-    // Switch to Auth Screen while destroying Workspace.
+    // Clear account-scoped UI while retaining the local workspace when supported.
     fn log_out(&mut self, _: &(), ctx: &mut ViewContext<Self>) -> bool {
         self.pending_account_first_settings_class = None;
         self.pending_account_first_tutorial_after_settings = false;
@@ -2559,12 +2571,16 @@ impl RootView {
 
                 let is_logged_in = AuthStateProvider::as_ref(ctx).get().is_logged_in();
                 // Account-first always presents account creation to logged-out users.
-                // The fallback flow only requires login for account-backed settings.
+                // The fallback flow only requires login for explicitly hosted settings.
                 let ai_enabled = selected_settings.is_ai_enabled();
+                let warp_hosted_selected = selected_settings.is_warp_agent_setup();
                 let warp_drive_enabled = selected_settings.is_warp_drive_enabled();
                 // With old onboarding, we ask user to log in before onboarding, so don't do it after onboarding completes.
-                let requires_login =
-                    requires_post_onboarding_login(is_logged_in, ai_enabled, warp_drive_enabled);
+                let requires_login = requires_post_onboarding_login(
+                    is_logged_in,
+                    warp_hosted_selected,
+                    warp_drive_enabled,
+                );
 
                 if requires_login {
                     refresh_pending_onboarding_choices(
@@ -4116,7 +4132,16 @@ impl AuthOnboardingState {
                 // No workspace to clean up for onboarding/login slide state
             }
             AuthOnboardingState::Terminal(workspace) => {
-                // Clean up current workspace before resetting.
+                if AgentBackend::Acp(AcpAgentConfig::codex().id).availability(ctx)
+                    == AgentBackendAvailability::LocalAvailable
+                {
+                    workspace.update(ctx, |workspace, ctx| {
+                        workspace.retain_after_log_out(ctx);
+                    });
+                    ctx.emit(RootViewEvent::AuthOnboardingStateChanged);
+                    return;
+                }
+
                 workspace.update(ctx, |workspace, ctx| {
                     workspace.on_log_out(ctx);
                 });

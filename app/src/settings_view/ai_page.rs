@@ -57,6 +57,8 @@ use super::{
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::ai::aws_credentials::refresh_aws_credentials;
+#[cfg(not(target_family = "wasm"))]
+use crate::ai::backend::AcpAgentConfig;
 use crate::ai::blocklist::BlocklistAIPermissions;
 use crate::ai::blocklist::agent_view::agent_input_footer::editor::{
     AgentToolbarEditorMode, AgentToolbarInlineEditor,
@@ -2874,6 +2876,8 @@ impl AISettingsPageView {
             None => {
                 // Full page: all widgets (legacy behavior)
                 widgets.push(Box::new(GlobalAIWidget::default()));
+                #[cfg(not(target_family = "wasm"))]
+                widgets.push(Box::new(CodexAcpWidget));
                 if !FeatureFlag::UsageBasedPricing.is_enabled() {
                     widgets.push(Box::new(UsageWidget::new(ctx)));
                 }
@@ -2925,8 +2929,10 @@ impl AISettingsPageView {
                 }
             }
             Some(AISubpage::WarpAgent) => {
-                // Oz page: global toggle + Active AI + Input + Other
+                // Warp Agent page: global toggle + Codex ACP + Active AI + Input + Other
                 widgets.push(Box::new(GlobalAIWidget::default()));
+                #[cfg(not(target_family = "wasm"))]
+                widgets.push(Box::new(CodexAcpWidget));
                 if ai_settings
                     .intelligent_autosuggestions_enabled_internal
                     .is_supported_on_current_platform()
@@ -5027,6 +5033,220 @@ impl SettingsWidget for GlobalAIWidget {
 
         Container::new(row.finish())
             .with_padding_bottom(15.)
+            .finish()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct CodexAcpWidget;
+
+#[cfg(not(target_family = "wasm"))]
+impl CodexAcpWidget {
+    fn render_value_row(
+        label: String,
+        value: String,
+        use_monospace_font: bool,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let value = if use_monospace_font {
+            appearance
+                .ui_builder()
+                .wrappable_text(value, true)
+                .with_style(UiComponentStyles {
+                    font_color: Some(styles::header_font_color(true, app).into_solid()),
+                    font_family_id: Some(appearance.monospace_font_family()),
+                    font_size: Some(appearance.ui_font_size()),
+                    ..Default::default()
+                })
+                .build()
+                .finish()
+        } else {
+            Text::new(
+                value,
+                appearance.ui_font_family(),
+                appearance.ui_font_size(),
+            )
+            .with_color(styles::header_font_color(true, app).into())
+            .soft_wrap(true)
+            .finish()
+        };
+
+        Flex::column()
+            .with_spacing(4.)
+            .with_child(
+                Text::new_inline(label, appearance.ui_font_family(), CONTENT_FONT_SIZE)
+                    .with_style(Properties::default().weight(Weight::Semibold))
+                    .with_color(styles::description_font_color(true, app).into())
+                    .finish(),
+            )
+            .with_child(value)
+            .finish()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl SettingsWidget for CodexAcpWidget {
+    type View = AISettingsPageView;
+
+    fn search_terms(&self) -> &str {
+        "codex acp agent client protocol local adapter executable arguments argv readiness install npm browser authentication login launch fingerprint confirmed"
+    }
+
+    fn render(
+        &self,
+        _view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let ai_settings = AISettings::as_ref(app);
+        let config =
+            AcpAgentConfig::codex_with_launch_settings(ai_settings.codex_acp_launch_config.value());
+        let launch_fingerprint = config.launch_fingerprint();
+        let launch_fingerprint_is_confirmed = ai_settings
+            .confirmed_codex_acp_launch_config_hash
+            .value()
+            .as_deref()
+            == Some(launch_fingerprint.as_str());
+        let readiness = acp_client::executable_readiness(&config.executable);
+
+        let mut launch_details = Flex::column()
+            .with_spacing(12.)
+            .with_child(Self::render_value_row(
+                "Configured executable".to_string(),
+                config.executable.display().to_string(),
+                true,
+                appearance,
+                app,
+            ))
+            .with_child(Self::render_value_row(
+                "Arguments".to_string(),
+                if config.args.is_empty() {
+                    "None configured".to_string()
+                } else {
+                    format!("{} configured", config.args.len())
+                },
+                false,
+                appearance,
+                app,
+            ));
+
+        for (index, argument) in config.args.iter().enumerate() {
+            launch_details.add_child(Self::render_value_row(
+                format!("Argument [{index}]"),
+                argument.clone(),
+                true,
+                appearance,
+                app,
+            ));
+        }
+
+        match readiness {
+            acp_client::AcpExecutableReadiness::Ready { resolved_path } => {
+                launch_details.add_child(Self::render_value_row(
+                    "Readiness".to_string(),
+                    "Ready".to_string(),
+                    false,
+                    appearance,
+                    app,
+                ));
+                launch_details.add_child(Self::render_value_row(
+                    "Resolved executable".to_string(),
+                    resolved_path.display().to_string(),
+                    true,
+                    appearance,
+                    app,
+                ));
+            }
+            acp_client::AcpExecutableReadiness::NotFound => {
+                launch_details.add_child(Self::render_value_row(
+                    "Readiness".to_string(),
+                    "Not found".to_string(),
+                    false,
+                    appearance,
+                    app,
+                ));
+            }
+        }
+
+        launch_details.add_child(Self::render_value_row(
+            "Exact launch fingerprint".to_string(),
+            if launch_fingerprint_is_confirmed {
+                "Confirmed".to_string()
+            } else {
+                "Not confirmed".to_string()
+            },
+            false,
+            appearance,
+            app,
+        ));
+
+        let launch_details = Container::new(launch_details.finish())
+            .with_uniform_padding(12.)
+            .with_background(appearance.theme().surface_2())
+            .with_border(Border::all(1.).with_border_fill(appearance.theme().outline()))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+            .finish();
+
+        let description = Text::new(
+            "Codex ACP runs as a device-local Agent backend and does not depend on Warp-hosted AI being enabled.",
+            appearance.ui_font_family(),
+            appearance.ui_font_size(),
+        )
+        .with_color(styles::description_font_color(true, app).into())
+        .soft_wrap(true)
+        .finish();
+
+        let confirmation_description = Text::new(
+            "Confirmation applies to this exact executable and ordered argument vector. Changing either requires a new confirmation.",
+            appearance.ui_font_family(),
+            appearance.ui_font_size(),
+        )
+        .with_color(styles::description_font_color(true, app).into())
+        .soft_wrap(true)
+        .finish();
+
+        Flex::column()
+            .with_child(render_separator(appearance))
+            .with_child(
+                build_sub_header(
+                    appearance,
+                    "Codex ACP",
+                    Some(styles::header_font_color(true, app)),
+                )
+                .with_padding_bottom(HEADER_PADDING)
+                .finish(),
+            )
+            .with_child(
+                Container::new(description)
+                    .with_margin_bottom(12.)
+                    .finish(),
+            )
+            .with_child(launch_details)
+            .with_child(
+                Container::new(confirmation_description)
+                    .with_margin_top(8.)
+                    .with_margin_bottom(12.)
+                    .finish(),
+            )
+            .with_child(render_settings_info_banner(
+                "Install the Codex ACP adapter",
+                Some(
+                    "Run npm install -g @agentclientprotocol/codex-acp in a visible terminal if the configured executable is not found.",
+                ),
+                appearance,
+            ))
+            .with_child(
+                Container::new(render_settings_info_banner(
+                    "Authenticate Codex with browser login",
+                    Some(
+                        "Run codex login in a visible terminal. Warp does not start a hidden login process.",
+                    ),
+                    appearance,
+                ))
+                .with_margin_top(8.)
+                .finish(),
+            )
             .finish()
     }
 }

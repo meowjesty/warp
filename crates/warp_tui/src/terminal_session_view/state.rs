@@ -402,6 +402,7 @@ impl TuiTerminalSessionState {
                     BlockingInputSource::LongRunningCommand => TuiInputTarget::Pty,
                     BlockingInputSource::AskQuestion(_)
                     | BlockingInputSource::Permission(_)
+                    | BlockingInputSource::AcpPermission(_)
                     | BlockingInputSource::Orchestration(_)
                     | BlockingInputSource::Handoff(_) => TuiInputTarget::Disabled,
                 },
@@ -495,6 +496,7 @@ impl TuiTerminalSessionState {
             TuiInteractionState::Blocking(
                 BlockingInputSource::AskQuestion(_)
                 | BlockingInputSource::Permission(_)
+                | BlockingInputSource::AcpPermission(_)
                 | BlockingInputSource::Orchestration(_)
                 | BlockingInputSource::Handoff(_),
             )

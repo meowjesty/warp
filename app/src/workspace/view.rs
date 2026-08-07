@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod acp_launch_confirmation_modal;
 pub(crate) mod auto_handoff_sleep_modal;
 mod build_plan_migration_modal;
 pub(crate) mod cloud_agent_capacity_modal;
@@ -183,6 +185,9 @@ use crate::ai::ambient_agents::AmbientAgentTaskId;
 use crate::ai::ambient_agents::telemetry::{CloudAgentTelemetryEvent, CloudModeEntryPoint};
 #[cfg(all(feature = "local_fs", not(target_family = "wasm")))]
 use crate::ai::ambient_agents::telemetry::{HandoffEntryPoint, HandoffSurface};
+use crate::ai::backend::{
+    AcpAgentConfig, AgentBackend, AgentBackendAvailability, AgentBackendSelectionModel,
+};
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::agent_view::agent_input_footer::editor::AgentToolbarEditorMode;
 use crate::ai::blocklist::agent_view::editor::{AgentToolbarEditorEvent, AgentToolbarEditorModal};
@@ -500,6 +505,10 @@ use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::TabCloseButtonPosition;
 use crate::workspace::toast_stack::{
     ToastStack, ToastStack as WorkspaceToastStack, ToastStackEvent as WorkspaceToastStackEvent,
+};
+#[cfg(not(target_family = "wasm"))]
+use crate::workspace::view::acp_launch_confirmation_modal::{
+    AcpLaunchConfirmationEvent, AcpLaunchConfirmationView,
 };
 use crate::workspace::view::auto_handoff_sleep_modal::{
     AutoHandoffSleepModal, AutoHandoffSleepModalEvent,
@@ -1197,6 +1206,8 @@ pub struct Workspace {
     /// orchestration cards' "New API key…" flow. Cloud mode renders the
     /// FTUX view inline and does not use this.
     create_auth_secret_modal: Option<ViewHandle<Modal<AuthSecretFtuxView>>>,
+    #[cfg(not(target_family = "wasm"))]
+    acp_launch_confirmation_modal: Option<ViewHandle<Modal<AcpLaunchConfirmationView>>>,
 }
 
 impl Workspace {
@@ -3519,6 +3530,8 @@ impl Workspace {
                 Self::build_remove_tab_config_confirmation_dialog(ctx),
             handoff_environment_creation_modal: None,
             create_auth_secret_modal: None,
+            #[cfg(not(target_family = "wasm"))]
+            acp_launch_confirmation_modal: None,
         };
 
         ws.configure_new_workspace(workspace_setting, ctx);
@@ -4245,7 +4258,9 @@ impl Workspace {
         shell: Option<AvailableShell>,
         ctx: &mut ViewContext<Self>,
     ) {
-        let show_warp_home = !ContextFlag::CreateNewSession.is_enabled();
+        let show_warp_home = !ContextFlag::CreateNewSession.is_enabled()
+            && (cfg!(target_family = "wasm")
+                || AuthStateProvider::as_ref(ctx).get().is_logged_in());
         let mut placeholder_pane = None;
         let open_warp_drive = if !show_warp_home {
             if self.should_trigger_get_started_onboarding(ctx) {
@@ -4741,6 +4756,22 @@ impl Workspace {
 
     /// Add a new terminal tab and enter the agent view with a new conversation.
     fn add_terminal_tab_with_new_agent_view(&mut self, ctx: &mut ViewContext<Self>) {
+        if !AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx) {
+            if AgentBackendSelectionModel::selected_or_default(ctx) == AgentBackend::WarpHosted
+                && AgentBackend::WarpHosted.availability(ctx)
+                    == AgentBackendAvailability::RequiresWarpLogin
+            {
+                AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
+                    auth_manager.attempt_login_gated_feature(
+                        "Warp Agent",
+                        AuthViewVariant::RequireLoginCloseable,
+                        ctx,
+                    );
+                });
+            }
+            return;
+        }
+
         let was_left_panel_open = self.active_tab_pane_group().as_ref(ctx).left_panel_open;
         self.add_new_session_tab_internal_with_default_session_mode_behavior(
             NewSessionSource::Tab,
@@ -6730,7 +6761,7 @@ impl Workspace {
     ) -> Vec<MenuItem<WorkspaceAction>> {
         let mut menu_items = vec![];
 
-        let is_any_ai_enabled = AISettings::as_ref(ctx).is_any_ai_enabled(ctx);
+        let is_any_ai_enabled = AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx);
         let ai_settings = AISettings::as_ref(ctx);
         let effective_default = ai_settings.default_session_mode(ctx);
         let default_tab_config_path = ai_settings.default_tab_config_path().to_string();
@@ -15387,6 +15418,78 @@ impl Workspace {
         }
     }
 
+    fn apply_agent_backend_selection(
+        &mut self,
+        terminal_view_id: EntityId,
+        backend: AgentBackend,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        AgentBackendSelectionModel::handle(ctx).update(ctx, |selection, ctx| {
+            selection.set_selected(backend, ctx);
+        });
+        self.handle_action(
+            &WorkspaceAction::StartNewConversation { terminal_view_id },
+            ctx,
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn show_acp_launch_confirmation(
+        &mut self,
+        terminal_view_id: EntityId,
+        config: AcpAgentConfig,
+        selected_backend: Option<AgentBackend>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let fingerprint = config.launch_fingerprint();
+        let body = ctx.add_typed_action_view(|ctx| {
+            AcpLaunchConfirmationView::new(config.executable, config.args, fingerprint, ctx)
+        });
+        ctx.subscribe_to_view(&body, move |workspace, _, event, ctx| match event {
+            AcpLaunchConfirmationEvent::Confirmed { fingerprint } => {
+                let saved = AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                    settings
+                        .confirmed_codex_acp_launch_config_hash
+                        .set_value(Some(fingerprint.clone()), ctx)
+                        .is_ok()
+                });
+                if saved {
+                    workspace.dismiss_acp_launch_confirmation(ctx);
+                    if let Some(backend) = selected_backend.clone() {
+                        workspace.apply_agent_backend_selection(terminal_view_id, backend, ctx);
+                    }
+                }
+            }
+            AcpLaunchConfirmationEvent::Cancelled => {
+                workspace.dismiss_acp_launch_confirmation(ctx);
+            }
+        });
+        let modal = ctx.add_typed_action_view(|ctx| {
+            Modal::new(Some("Launch local Codex Agent".to_string()), body, ctx).with_modal_style(
+                UiComponentStyles {
+                    width: Some(560.),
+                    ..Default::default()
+                },
+            )
+        });
+        ctx.subscribe_to_view(&modal, |workspace, _, event, ctx| {
+            if matches!(event, ModalEvent::Close) {
+                workspace.dismiss_acp_launch_confirmation(ctx);
+            }
+        });
+        ctx.focus(&modal);
+        self.acp_launch_confirmation_modal = Some(modal);
+        ctx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn dismiss_acp_launch_confirmation(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.acp_launch_confirmation_modal.take().is_some() {
+            self.focus_active_tab(ctx);
+            ctx.notify();
+        }
+    }
+
     fn show_cloud_mode_v2_environment_creation_modal(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(source_view) = self
             .active_tab_pane_group()
@@ -15645,6 +15748,27 @@ impl Workspace {
         let source_conversation_id = history
             .as_ref(ctx)
             .active_conversation_id(terminal_surface_id);
+        if source_conversation_id.is_some_and(|conversation_id| {
+            !history
+                .as_ref(ctx)
+                .can_conversation_be_handed_off(&conversation_id)
+        }) {
+            Self::record_automatic_handoff_failed(intent, ctx);
+            if intent.shows_user_feedback() {
+                let window_id = ctx.window_id();
+                WorkspaceToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                    toast_stack.add_ephemeral_toast(
+                        DismissibleToast::error(
+                            "Local ACP conversations cannot be handed off to Warp Cloud"
+                                .to_string(),
+                        ),
+                        window_id,
+                        ctx,
+                    );
+                });
+            }
+            return;
+        }
         let current_working_directory = source_view.as_ref(ctx).pwd();
         let session_id = source_view
             .as_ref(ctx)
@@ -18055,7 +18179,7 @@ impl Workspace {
                         );
                     }
                     OpenWarpAI => {
-                        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+                        if !AISettings::as_ref(ctx).is_selected_agent_backend_enabled(ctx) {
                             return;
                         }
 
@@ -23613,7 +23737,15 @@ impl Workspace {
         }
     }
 
-    /// Triggers the necessary cleanup for when a user logs out.
+    /// Refreshes account-dependent workspace state after logout while retaining
+    /// local terminal sessions.
+    pub fn retain_after_log_out(&mut self, ctx: &mut ViewContext<Self>) {
+        self.auth_state = AuthStateProvider::as_ref(ctx).get().clone();
+        self.update_left_panel_available_views(ctx);
+        ctx.notify();
+    }
+
+    /// Triggers the necessary cleanup before the workspace is destroyed on logout.
     pub fn on_log_out(&mut self, ctx: &mut ViewContext<Self>) {
         // Logging out should mimic the same behaviour as closing a window.
         // This gives views a chance to clean up any state through on_view_detached before being dropped.
@@ -25378,6 +25510,86 @@ impl TypedActionView for Workspace {
             FocusPane(locator) => {
                 self.focus_pane(*locator, ctx);
             }
+            SelectAgentBackend {
+                terminal_view_id,
+                backend,
+            } => match backend {
+                AgentBackend::WarpHosted => {
+                    if backend.availability(ctx) == AgentBackendAvailability::RequiresWarpLogin {
+                        AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
+                            auth_manager.attempt_login_gated_feature(
+                                "Warp Agent",
+                                AuthViewVariant::RequireLoginCloseable,
+                                ctx,
+                            );
+                        });
+                    } else if backend.availability(ctx) == AgentBackendAvailability::HostedAvailable
+                    {
+                        self.apply_agent_backend_selection(*terminal_view_id, backend.clone(), ctx);
+                    }
+                }
+                AgentBackend::Acp(agent_id) => {
+                    #[cfg(not(target_family = "wasm"))]
+                    if backend.availability(ctx) == AgentBackendAvailability::LocalAvailable {
+                        let launch_settings = AISettings::as_ref(ctx)
+                            .codex_acp_launch_config
+                            .value()
+                            .clone();
+                        if let Some(config) = AcpAgentConfig::configured_with_launch_settings(
+                            agent_id,
+                            &launch_settings,
+                        ) {
+                            let fingerprint = config.launch_fingerprint();
+                            let is_confirmed = AISettings::as_ref(ctx)
+                                .confirmed_codex_acp_launch_config_hash
+                                .value()
+                                .as_deref()
+                                == Some(fingerprint.as_str());
+                            let is_ready = matches!(
+                                acp_client::executable_readiness(&config.executable),
+                                acp_client::AcpExecutableReadiness::Ready { .. }
+                            );
+                            if is_confirmed && is_ready {
+                                self.apply_agent_backend_selection(
+                                    *terminal_view_id,
+                                    backend.clone(),
+                                    ctx,
+                                );
+                            } else {
+                                self.show_acp_launch_confirmation(
+                                    *terminal_view_id,
+                                    config,
+                                    Some(backend.clone()),
+                                    ctx,
+                                );
+                            }
+                        }
+                    }
+                }
+            },
+            ConfirmAcpLaunch { terminal_view_id } => {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let launch_settings = AISettings::as_ref(ctx)
+                        .codex_acp_launch_config
+                        .value()
+                        .clone();
+                    let config = AcpAgentConfig::codex_with_launch_settings(&launch_settings);
+                    let fingerprint = config.launch_fingerprint();
+                    let is_confirmed = AISettings::as_ref(ctx)
+                        .confirmed_codex_acp_launch_config_hash
+                        .value()
+                        .as_deref()
+                        == Some(fingerprint.as_str());
+                    let is_ready = matches!(
+                        acp_client::executable_readiness(&config.executable),
+                        acp_client::AcpExecutableReadiness::Ready { .. }
+                    );
+                    if !is_confirmed || !is_ready {
+                        self.show_acp_launch_confirmation(*terminal_view_id, config, None, ctx);
+                    }
+                }
+            }
             StartNewConversation { terminal_view_id } => {
                 Self::set_pending_query_state_for_terminal_view(
                     *terminal_view_id,
@@ -26268,7 +26480,7 @@ impl View for Workspace {
             context.set.insert("IsOnline");
         }
 
-        if AISettings::as_ref(app).is_any_ai_enabled(app) {
+        if AISettings::as_ref(app).is_selected_agent_backend_enabled(app) {
             context.set.insert(flags::IS_ANY_AI_ENABLED);
         }
 
@@ -27419,6 +27631,11 @@ impl View for Workspace {
 
         if let Some(create_auth_secret_modal) = &self.create_auth_secret_modal {
             stack.add_child(ChildView::new(create_auth_secret_modal).finish());
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(acp_launch_confirmation_modal) = &self.acp_launch_confirmation_modal {
+            stack.add_child(ChildView::new(acp_launch_confirmation_modal).finish());
         }
 
         if FeatureFlag::CreatingSharedSessions.is_enabled()

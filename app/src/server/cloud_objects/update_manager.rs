@@ -634,6 +634,10 @@ impl UpdateManager {
 
     /// Out-of-band (from the regular poll) refresh of updated objects.
     pub fn refresh_updated_objects(&mut self, ctx: &mut ModelContext<Self>) {
+        if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
+            return;
+        }
+
         let object_client = self.object_client.clone();
         let cloud_model = CloudModel::as_ref(ctx);
         let versions_for_all_objects = cloud_model.get_versions_for_all_objects(ctx);
@@ -763,6 +767,10 @@ impl UpdateManager {
         force_refresh: bool,
         ctx: &mut ModelContext<UpdateManager>,
     ) {
+        if !AuthStateProvider::as_ref(ctx).get().is_logged_in() {
+            return;
+        }
+
         match request_state {
             RequestState::RequestSucceeded(response) => {
                 self.on_changed_objects_fetched(response, force_refresh, ctx);

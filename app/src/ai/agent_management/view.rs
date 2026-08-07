@@ -1095,7 +1095,12 @@ impl AgentManagementView {
                 copy_link_url,
             )
         } else if let Some(conversation_id) = entry.identity.local_conversation_id {
-            ActionButtonsConfig::for_conversation(conversation_id, open_action, copy_link_url)
+            ActionButtonsConfig::for_conversation(
+                conversation_id,
+                open_action,
+                copy_link_url,
+                entry.capabilities.can_fork_locally,
+            )
         } else {
             ActionButtonsConfig {
                 open_action,

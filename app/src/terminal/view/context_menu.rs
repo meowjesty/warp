@@ -332,13 +332,15 @@ impl TerminalView {
                 .into_item(),
         );
 
-        items.push(
-            MenuItemFields::new("Fork")
-                .with_on_select_action(TerminalAction::ContextMenu(
-                    ContextMenuAction::ForkAIConversation { conversation_id },
-                ))
-                .into_item(),
-        );
+        if BlocklistAIHistoryModel::as_ref(ctx).can_conversation_be_forked(&conversation_id) {
+            items.push(
+                MenuItemFields::new("Fork")
+                    .with_on_select_action(TerminalAction::ContextMenu(
+                        ContextMenuAction::ForkAIConversation { conversation_id },
+                    ))
+                    .into_item(),
+            );
+        }
 
         if let Some(conversation_token) = self.conversation_server_token(conversation_id, ctx) {
             let server_output_id = self.conversation_debug_request_id(conversation_id, ctx);
@@ -399,7 +401,9 @@ impl TerminalView {
             )
         };
 
-        if !cfg!(target_family = "wasm") {
+        if !cfg!(target_family = "wasm")
+            && BlocklistAIHistoryModel::as_ref(ctx).can_conversation_be_forked(&ai_conversation_id)
+        {
             let fork_label = fork_label_for_query(
                 &self
                     .rich_content_views
@@ -442,7 +446,10 @@ impl TerminalView {
         }
 
         // We can't revert restored blocks since we don't restore the full diff
-        if FeatureFlag::RevertToCheckpoints.is_enabled() && !is_restored {
+        if FeatureFlag::RevertToCheckpoints.is_enabled()
+            && !is_restored
+            && BlocklistAIHistoryModel::as_ref(ctx).can_conversation_be_forked(&ai_conversation_id)
+        {
             menu_items.push(
                 MenuItemFields::new("Rewind to before here")
                     .with_on_select_action(TerminalAction::RewindAIConversation {

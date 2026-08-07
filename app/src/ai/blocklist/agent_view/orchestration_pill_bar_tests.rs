@@ -157,6 +157,7 @@ fn pill_bar_data_layer_finds_restored_children_before_pane_creation() {
                     conversation_id: child_id.to_string(),
                     conversation_data: serde_json::to_string(&AgentConversationData {
                         server_conversation_token: Some("child-token".to_string()),
+                        backend_identity: Default::default(),
                         conversation_usage_metadata: None,
                         reverted_action_ids: None,
                         forked_from_server_conversation_token: None,
@@ -208,6 +209,7 @@ fn pill_bar_data_layer_finds_restored_children_before_pane_creation() {
                     conversation_id: parent_id.to_string(),
                     conversation_data: serde_json::to_string(&AgentConversationData {
                         server_conversation_token: Some("parent-token".to_string()),
+                        backend_identity: Default::default(),
                         conversation_usage_metadata: None,
                         reverted_action_ids: None,
                         forked_from_server_conversation_token: None,

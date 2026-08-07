@@ -68,11 +68,12 @@ impl ActionButtonsConfig {
         conversation_id: AIConversationId,
         open_action: Option<WorkspaceAction>,
         copy_link_url: Option<String>,
+        can_fork: bool,
     ) -> Self {
         Self {
             open_action,
             cancel_task_id: None,
-            fork_conversation_id: Some(conversation_id),
+            fork_conversation_id: can_fork.then_some(conversation_id),
             view_details_item_id: None,
             copy_link_url,
         }

@@ -15,7 +15,7 @@ use crate::ai::llms::LLMPreferences;
 use crate::auth::AuthStateProvider;
 use crate::auth::auth_manager::AuthManager;
 use crate::network::NetworkStatus;
-use crate::persistence::model::AgentConversationData;
+use crate::persistence::model::{AcpAgentId, AgentConversationData, PersistedAgentBackendIdentity};
 use crate::server::server_api::ServerApiProvider;
 use crate::test_util::settings::initialize_settings_for_tests;
 use crate::workspaces::user_workspaces::UserWorkspaces;
@@ -229,6 +229,13 @@ fn agent_output_message(id: &str, request_id: &str) -> api::Message {
 }
 
 fn restored_conversation_with_queries(queries: &[&str]) -> AIConversation {
+    restored_conversation_with_queries_and_data(queries, None)
+}
+
+fn restored_conversation_with_queries_and_data(
+    queries: &[&str],
+    conversation_data: Option<AgentConversationData>,
+) -> AIConversation {
     let messages = queries
         .iter()
         .enumerate()
@@ -251,7 +258,7 @@ fn restored_conversation_with_queries(queries: &[&str]) -> AIConversation {
             summary: String::new(),
             server_data: String::new(),
         }],
-        None,
+        conversation_data,
     )
     .unwrap()
 }
@@ -326,6 +333,29 @@ fn title_falls_back_to_initial_query_when_root_description_is_empty() {
     let conversation = restored_conversation_with_queries(&["Initial query"]);
 
     assert_eq!(conversation.title().as_deref(), Some("Initial query"));
+}
+
+#[test]
+fn restored_acp_conversation_keeps_backend_session_and_local_title() {
+    let backend_identity = PersistedAgentBackendIdentity::Acp {
+        agent_id: AcpAgentId::new("codex"),
+        session_id: Some("opaque-session".to_string()),
+    };
+    let conversation = restored_conversation_with_queries_and_data(
+        &["Explain this repository"],
+        Some(AgentConversationData {
+            server_conversation_token: Some("must-not-be-used".to_string()),
+            backend_identity: backend_identity.clone(),
+            ..Default::default()
+        }),
+    );
+
+    assert_eq!(conversation.backend_identity(), &backend_identity);
+    assert_eq!(
+        conversation.title().as_deref(),
+        Some("Explain this repository")
+    );
+    assert_eq!(conversation.server_conversation_token(), None);
 }
 
 #[test]

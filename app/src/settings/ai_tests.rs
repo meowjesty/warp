@@ -34,6 +34,30 @@ fn create_test_request_limit_info(
 }
 
 #[test]
+fn codex_acp_launch_configuration_is_local_public_and_shared_by_gui_and_tui() {
+    let setting = CodexAcpLaunchConfig::new(None);
+    assert_eq!(setting.value(), &AcpAgentLaunchSettings::default());
+    assert_eq!(CodexAcpLaunchConfig::toml_path(), Some("agents.acp.codex"));
+    assert_eq!(CodexAcpLaunchConfig::sync_to_cloud(), SyncToCloud::Never);
+    assert!(!CodexAcpLaunchConfig::is_private());
+
+    let entry = inventory::iter::<SettingSchemaEntry>
+        .into_iter()
+        .find(|entry| entry.hierarchy == Some("agents.acp") && entry.storage_key == "codex")
+        .expect("expected Codex ACP launch configuration schema entry");
+    let surfaces: SettingSurfaces = (entry.surfaces_fn)();
+    assert!(surfaces.includes(SettingsMode::Gui));
+    assert!(surfaces.includes(SettingsMode::Tui));
+
+    assert_eq!(
+        ConfirmedCodexAcpLaunchConfigHash::sync_to_cloud(),
+        SyncToCloud::Never
+    );
+    assert!(ConfirmedCodexAcpLaunchConfigHash::is_private());
+    assert!(ConfirmedCodexAcpLaunchConfigHash::toml_path().is_none());
+}
+
+#[test]
 fn auto_approve_denylist_bypass_defaults_on_and_is_available_in_gui_and_tui_settings() {
     let setting = AutoApproveBypassesCommandDenylist::new(None);
     assert!(*setting.value());
@@ -934,6 +958,61 @@ fn test_voice_input_languages_includes_common_languages() {
         );
     }
 }
+#[test]
+fn selected_backend_enablement_distinguishes_hosted_and_local_settings() {
+    use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendSelectionModel};
+
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        app.add_singleton_model(|_| AuthStateProvider::new_for_test());
+        app.add_singleton_model(UserWorkspaces::default_mock);
+        app.add_singleton_model(AgentBackendSelectionModel::new);
+
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings.is_any_ai_enabled.set_value(false, ctx).unwrap();
+            settings.local_agent_enabled.set_value(true, ctx).unwrap();
+        });
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(!settings.is_selected_agent_backend_enabled(ctx));
+        });
+
+        AgentBackendSelectionModel::handle(&app).update(&mut app, |selection, ctx| {
+            selection.set_selected(AgentBackend::Acp(AcpAgentConfig::codex().id), ctx);
+        });
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(settings.is_selected_agent_backend_enabled(ctx));
+        });
+    });
+}
+
+#[test]
+fn logged_out_local_agent_intent_keeps_local_surface_and_history_available() {
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+        app.add_singleton_model(|_| AuthStateProvider::new_logged_out_for_test());
+        app.add_singleton_model(UserWorkspaces::default_mock);
+
+        AISettings::handle(&app).update(&mut app, |settings, ctx| {
+            settings.is_any_ai_enabled.set_value(false, ctx).unwrap();
+            settings.local_agent_enabled.set_value(true, ctx).unwrap();
+            settings
+                .default_session_mode_internal
+                .set_value(DefaultSessionMode::Agent, ctx)
+                .unwrap();
+        });
+
+        AISettings::handle(&app).read(&app, |settings, ctx| {
+            assert!(settings.is_local_agent_enabled(ctx));
+            assert!(!settings.is_any_ai_enabled(ctx));
+            assert!(settings.is_conversation_history_available(ctx));
+            assert_eq!(
+                settings.default_session_mode(ctx),
+                DefaultSessionMode::Agent
+            );
+        });
+    });
+}
+
 #[test]
 fn ai_autodetection_defaults_to_opt_in() {
     App::test((), |mut app| async move {

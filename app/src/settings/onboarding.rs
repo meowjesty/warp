@@ -5,6 +5,7 @@ use warp_core::features::FeatureFlag;
 use warp_errors::report_if_error;
 use warpui::{AppContext, SingletonEntity as _};
 
+use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendSelectionModel};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::execution_profiles::{ActionPermission, WriteToPtyPermission};
 use crate::drive::settings::WarpDriveSettings;
@@ -19,17 +20,8 @@ pub fn apply_account_first_onboarding_settings(
     account_class: Option<FtueAccountClass>,
     app: &mut AppContext,
 ) {
-    // Every authenticated account-first user gets the Warp Agent surface,
-    // including standard-free accounts with no included Warp credits. Skipping
-    // account creation is the only outcome that leaves Agent disabled.
-    let is_ai_enabled = match account_class {
-        None => false,
-        Some(
-            FtueAccountClass::Paid | FtueAccountClass::FreeIcp | FtueAccountClass::FreeStandard,
-        ) => true,
-    };
-
-    match selected_settings {
+    apply_backend_selection(selected_settings, app);
+    let (local_agent_enabled, hosted_ai_enabled) = match selected_settings {
         SelectedSettings::AgentDrivenDevelopment {
             agent_settings,
             ui_customization,
@@ -39,6 +31,10 @@ pub fn apply_account_first_onboarding_settings(
             if let Some(ui) = ui_customization {
                 apply_ui_customization_settings(ui, true, app);
             }
+            (
+                true,
+                account_class.is_some() && selected_settings.is_warp_agent_setup(),
+            )
         }
         SelectedSettings::Terminal {
             ui_customization,
@@ -60,25 +56,40 @@ pub fn apply_account_first_onboarding_settings(
                         .set_value(*show_agent_notifications, ctx)
                 );
             });
+            let hosted_ai_enabled = match account_class {
+                None => false,
+                Some(
+                    FtueAccountClass::Paid
+                    | FtueAccountClass::FreeIcp
+                    | FtueAccountClass::FreeStandard,
+                ) => true,
+            };
+            (false, hosted_ai_enabled)
         }
-    }
+    };
 
     AISettings::handle(app).update(app, |settings, ctx| {
-        report_if_error!(settings.is_any_ai_enabled.set_value(is_ai_enabled, ctx));
+        report_if_error!(
+            settings
+                .local_agent_enabled
+                .set_value(local_agent_enabled, ctx)
+        );
+        report_if_error!(settings.is_any_ai_enabled.set_value(hosted_ai_enabled, ctx));
     });
 }
 
 /// Applies onboarding settings based on the user's selected mode.
 ///
-/// `has_account` indicates whether the user has (or is creating) a real Warp
-/// account. Warp's AI features run on a Warp account, so agent intent only
-/// enables AI when `has_account` is true; skipping login leaves AI off.
+/// `has_account` indicates whether the user has (or is creating) a Warp
+/// account. Agent intent remains enabled when account creation is skipped so
+/// local Agent-backed choices can continue to use the native Agent surface.
 pub fn apply_onboarding_settings(
     selected_settings: &SelectedSettings,
     has_account: bool,
     app: &mut AppContext,
 ) {
-    let is_ai_enabled = match selected_settings {
+    apply_backend_selection(selected_settings, app);
+    let (local_agent_enabled, hosted_ai_enabled) = match selected_settings {
         SelectedSettings::AgentDrivenDevelopment {
             agent_settings,
             ui_customization,
@@ -88,11 +99,7 @@ pub fn apply_onboarding_settings(
             if let Some(ui) = ui_customization {
                 apply_ui_customization_settings(ui, true, app);
             }
-            // Agent intent means the user wants AI, but Warp's AI features run
-            // on a Warp account, so AI is only enabled once they have one.
-            // Skipping login leaves AI off even for agent intent (including the
-            // bring-your-own-agents `disable_oz` path).
-            has_account
+            (true, has_account && selected_settings.is_warp_agent_setup())
         }
         SelectedSettings::Terminal {
             ui_customization,
@@ -101,7 +108,7 @@ pub fn apply_onboarding_settings(
         } => {
             // In old onboarding, there's nothing to set for terminal intent.
             if !FeatureFlag::OpenWarpNewSettingsModes.is_enabled() {
-                true
+                (false, true)
             } else {
                 if let Some(ui) = ui_customization {
                     apply_ui_customization_settings(ui, false, app);
@@ -118,16 +125,42 @@ pub fn apply_onboarding_settings(
                             .set_value(*show_agent_notifications, ctx)
                     );
                 });
-                false
+                (false, false)
             }
         }
     };
 
     if FeatureFlag::OpenWarpNewSettingsModes.is_enabled() {
         AISettings::handle(app).update(app, |settings, ctx| {
-            report_if_error!(settings.is_any_ai_enabled.set_value(is_ai_enabled, ctx));
+            report_if_error!(
+                settings
+                    .local_agent_enabled
+                    .set_value(local_agent_enabled, ctx)
+            );
+            report_if_error!(settings.is_any_ai_enabled.set_value(hosted_ai_enabled, ctx));
         });
     }
+}
+
+fn apply_backend_selection(selected_settings: &SelectedSettings, app: &mut AppContext) {
+    let SelectedSettings::AgentDrivenDevelopment {
+        ai_setup_choice, ..
+    } = selected_settings
+    else {
+        return;
+    };
+    if !app.has_singleton_model::<AgentBackendSelectionModel>() {
+        return;
+    }
+
+    let backend = match ai_setup_choice {
+        onboarding::AiSetupChoice::WarpAgent => AgentBackend::WarpHosted,
+        onboarding::AiSetupChoice::Codex => AgentBackend::Acp(AcpAgentConfig::codex().id),
+        onboarding::AiSetupChoice::ThirdParty => return,
+    };
+    AgentBackendSelectionModel::handle(app).update(app, |selection, ctx| {
+        selection.set_selected(backend, ctx);
+    });
 }
 
 /// Applies the explicit UI customization settings chosen during the

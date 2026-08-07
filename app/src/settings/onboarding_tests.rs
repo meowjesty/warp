@@ -1,11 +1,12 @@
 use ai::LLMId;
 use chrono::{DateTime, Utc};
 use onboarding::slides::{AgentAutonomy, AgentDevelopmentSettings, ProjectOnboardingSettings};
-use onboarding::{SelectedSettings, UICustomizationSettings};
+use onboarding::{AiSetupChoice, SelectedSettings, UICustomizationSettings};
 use warp_core::features::FeatureFlag;
 use warpui::{App, SingletonEntity};
 
 use crate::LaunchMode;
+use crate::ai::backend::{AcpAgentConfig, AgentBackend, AgentBackendSelectionModel};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::ai::execution_profiles::{
     AIExecutionProfile, ActionPermission, CloudAIExecutionProfileModel,
@@ -121,6 +122,7 @@ fn apply_onboarding_settings_preserves_existing_cloud_profile_on_existing_user_l
         // base_model and "None" autonomy on the agent slide, which would
         // map to every `ActionPermission` being `AlwaysAsk`.
         let onboarding_settings = SelectedSettings::AgentDrivenDevelopment {
+            ai_setup_choice: Default::default(),
             agent_settings: AgentDevelopmentSettings {
                 selected_model_id: LLMId::from("onboarding-chosen-model"),
                 autonomy: Some(AgentAutonomy::None),
@@ -177,7 +179,7 @@ fn apply_onboarding_settings_preserves_existing_cloud_profile_on_existing_user_l
 }
 
 #[test]
-fn account_first_settings_enable_agent_for_authenticated_users_and_apply_ui_choices() {
+fn account_first_settings_keep_agent_enabled_and_apply_ui_choices() {
     let _account_first = FeatureFlag::AccountFirstOnboarding.override_enabled(true);
     App::test((), |mut app| async move {
         initialize_settings_for_tests(&mut app);
@@ -195,6 +197,7 @@ fn account_first_settings_enable_agent_for_authenticated_users_and_apply_ui_choi
         });
 
         let selected_settings = SelectedSettings::AgentDrivenDevelopment {
+            ai_setup_choice: Default::default(),
             agent_settings: AgentDevelopmentSettings {
                 selected_model_id: LLMId::from("auto"),
                 autonomy: None,
@@ -214,7 +217,7 @@ fn account_first_settings_enable_agent_for_authenticated_users_and_apply_ui_choi
             }),
         };
 
-        for (account_class, expected_ai) in [
+        for (account_class, expected_hosted_ai) in [
             (None, false),
             (Some(FtueAccountClass::FreeStandard), true),
             (Some(FtueAccountClass::FreeIcp), true),
@@ -224,7 +227,11 @@ fn account_first_settings_enable_agent_for_authenticated_users_and_apply_ui_choi
                 apply_account_first_onboarding_settings(&selected_settings, account_class, ctx);
             });
             app.read(|ctx| {
-                assert_eq!(*AISettings::as_ref(ctx).is_any_ai_enabled, expected_ai);
+                assert!(*AISettings::as_ref(ctx).local_agent_enabled);
+                assert_eq!(
+                    *AISettings::as_ref(ctx).is_any_ai_enabled,
+                    expected_hosted_ai
+                );
                 assert!(!*TabSettings::as_ref(ctx).use_vertical_tabs);
                 assert!(*TabSettings::as_ref(ctx).show_code_review_button);
                 assert!(!*WarpDriveSettings::as_ref(ctx).enable_warp_drive);
@@ -235,15 +242,13 @@ fn account_first_settings_enable_agent_for_authenticated_users_and_apply_ui_choi
     });
 }
 
-/// Warp's AI features run on a Warp account. For third-party agent intent
-/// (`disable_oz = true`), AI is therefore off when the user skips creating an
-/// account and on once they have one.
 #[test]
-fn apply_onboarding_settings_gates_third_party_ai_on_account() {
+fn apply_onboarding_settings_keeps_agent_ai_enabled_without_account() {
     let _flag = FeatureFlag::OpenWarpNewSettingsModes.override_enabled(true);
     App::test((), |mut app| async move {
         initialize_settings_for_tests(&mut app);
         app.add_singleton_model(|_| AuthStateProvider::new_for_test());
+        app.add_singleton_model(AgentBackendSelectionModel::new);
         app.add_singleton_model(SyncQueue::mock);
         app.add_singleton_model(|_| NetworkStatus::new());
         app.add_singleton_model(TeamTesterStatus::mock);
@@ -257,36 +262,29 @@ fn apply_onboarding_settings_gates_third_party_ai_on_account() {
         });
 
         let onboarding_settings = SelectedSettings::AgentDrivenDevelopment {
+            ai_setup_choice: AiSetupChoice::Codex,
             agent_settings: AgentDevelopmentSettings {
                 selected_model_id: LLMId::from("auto"),
                 autonomy: None,
                 cli_agent_toolbar_enabled: true,
                 session_default: onboarding::SessionDefault::Agent,
-                disable_oz: true,
+                disable_oz: false,
                 show_agent_notifications: true,
             },
             project_settings: ProjectOnboardingSettings::default(),
             ui_customization: None,
         };
 
-        // Skipping login (no account) leaves AI off, even for agent intent.
         app.update(|ctx| {
             apply_onboarding_settings(&onboarding_settings, false, ctx);
         });
-        let ai_disabled = app.read(|ctx| !*AISettings::as_ref(ctx).is_any_ai_enabled);
-        assert!(
-            ai_disabled,
-            "skipping login must disable AI even for agent intent"
-        );
-
-        // Creating an account turns AI on, including for third-party agents.
-        app.update(|ctx| {
-            apply_onboarding_settings(&onboarding_settings, true, ctx);
+        app.read(|ctx| {
+            assert!(*AISettings::as_ref(ctx).local_agent_enabled);
+            assert!(!*AISettings::as_ref(ctx).is_any_ai_enabled);
+            assert_eq!(
+                AgentBackendSelectionModel::as_ref(ctx).selected(),
+                AgentBackend::Acp(AcpAgentConfig::codex().id)
+            );
         });
-        let ai_enabled = app.read(|ctx| *AISettings::as_ref(ctx).is_any_ai_enabled);
-        assert!(
-            ai_enabled,
-            "creating an account must enable AI for third-party agent intent"
-        );
     })
 }

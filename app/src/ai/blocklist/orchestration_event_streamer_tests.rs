@@ -148,6 +148,7 @@ fn ai_conversation_new_restored_preserves_last_event_sequence() {
     };
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,

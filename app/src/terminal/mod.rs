@@ -26,6 +26,9 @@ mod audible_bell;
 pub use audible_bell::AudibleBell;
 pub mod available_shells;
 
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+pub mod acp_config_selector;
+pub mod agent_backend_selector;
 mod block_filter;
 pub mod block_list_element;
 pub mod block_list_viewport;

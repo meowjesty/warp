@@ -206,12 +206,18 @@ impl ConversationSearchItem {
         // We only want to show the fork button if the conversation is completed
         // (i.e. the agent has finished responding and there are no blocked commands
         // and is not yielded waiting for events).
-        let conversation_is_done = BlocklistAIHistoryModel::as_ref(app)
+        let history = BlocklistAIHistoryModel::as_ref(app);
+        let conversation_is_done = history
             .conversation(&conversation.id())
             .map(|c| c.status().is_done())
             .unwrap_or(true);
+        let conversation_can_fork = history.can_conversation_be_forked(&conversation.id());
 
-        if highlight_state.is_hovered() && conversation_is_done && !cfg!(target_family = "wasm") {
+        if highlight_state.is_hovered()
+            && conversation_is_done
+            && conversation_can_fork
+            && !cfg!(target_family = "wasm")
+        {
             // Base row content (unchanged layout for existing children)
             let base_row = Flex::row()
                 .with_child(Expanded::new(1.0, search_item_content).finish())

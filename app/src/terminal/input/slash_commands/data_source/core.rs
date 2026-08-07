@@ -14,7 +14,10 @@ use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::fonts::FamilyId;
 use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 
+use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_conversations_model::{AgentConversationsModel, AgentConversationsModelEvent};
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::backend::local_acp::{AcpSessionManager, AcpSessionManagerEvent};
 use crate::ai::blocklist::block::cli_controller::{CLISubagentController, CLISubagentEvent};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::skills::{SkillDescriptor, SkillManager};
@@ -28,8 +31,8 @@ use crate::terminal::cli_agent_sessions::{
     CLIAgentInputState, CLIAgentSessionsModel, CLIAgentSessionsModelEvent,
 };
 use crate::terminal::input::slash_command_model::{
-    DetectedCommand, DetectedSkillCommand, ParsedSlashCommandInput,
-    slash_command_composition_filter,
+    DetectedCommand, DetectedDynamicCommand, DetectedSkillCommand, DynamicSlashCommand,
+    ParsedSlashCommandInput, slash_command_composition_filter,
 };
 use crate::terminal::input::slash_commands::AcceptSlashCommandOrSavedPrompt;
 use crate::terminal::model::session::SessionType;
@@ -54,6 +57,45 @@ fn split_command_and_argument(buffer: &str) -> (&str, Option<&str>) {
         .map_or((buffer, None), |(command, argument)| {
             (command, Some(argument))
         })
+}
+
+fn parse_dynamic_command(
+    commands: &[DynamicSlashCommand],
+    buffer: &str,
+) -> Option<DetectedDynamicCommand> {
+    let (possible_command, possible_argument) = split_command_and_argument(buffer);
+    let command = commands
+        .iter()
+        .find(|command| command.slash_token() == possible_command)?;
+    Some(DetectedDynamicCommand {
+        command: command.clone(),
+        argument: possible_argument.map(str::to_owned),
+    })
+}
+
+fn static_command_is_shadowed(
+    command: &StaticCommand,
+    dynamic_commands: &[DynamicSlashCommand],
+) -> bool {
+    dynamic_commands
+        .iter()
+        .any(|dynamic_command| dynamic_command.slash_token() == command.name)
+}
+
+fn dynamic_command_selection_text(
+    command: &DynamicSlashCommand,
+    active_conversation_id: Option<AIConversationId>,
+    latest_commands: &[DynamicSlashCommand],
+) -> Option<String> {
+    if active_conversation_id != Some(command.conversation_id) || !latest_commands.contains(command)
+    {
+        return None;
+    }
+    let mut text = command.slash_token();
+    if command.input_hint.is_some() {
+        text.push(' ');
+    }
+    Some(text)
 }
 
 /// Command availability gates whose inputs are identical on every surface.
@@ -131,20 +173,42 @@ pub(super) fn subscribe_to_shared_dependencies<T>(
             }
         },
     );
-    // Recompute when the active conversation switches so commands gated on the active
-    // conversation's task (e.g. /continue-locally) update on navigation.
+    // Recompute when this terminal surface switches conversations. Dynamic ACP commands are
+    // scoped to the exact history-model conversation selected for this terminal.
     ctx.subscribe_to_model(
         &BlocklistAIHistoryModel::handle(ctx),
-        move |me, _, event, ctx| {
-            if matches!(
-                event,
-                BlocklistAIHistoryEvent::SetActiveConversation { .. }
-                    | BlocklistAIHistoryEvent::ClearedActiveConversation { .. }
-            ) {
+        move |me, _, event, ctx| match event {
+            BlocklistAIHistoryEvent::SetActiveConversation {
+                terminal_surface_id: event_terminal_surface_id,
+                ..
+            }
+            | BlocklistAIHistoryEvent::ClearedActiveConversation {
+                terminal_surface_id: event_terminal_surface_id,
+                ..
+            } if *event_terminal_surface_id == terminal_view_id => {
                 recompute_active_commands(me, ctx);
             }
+            _ => {}
         },
     );
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    if ctx.has_singleton_model::<AcpSessionManager>() {
+        ctx.subscribe_to_model(
+            &AcpSessionManager::handle(ctx),
+            move |me, _, event, ctx| match event {
+                AcpSessionManagerEvent::AvailableCommandsChanged(conversation_id)
+                    if BlocklistAIHistoryModel::as_ref(ctx)
+                        .active_conversation(terminal_view_id)
+                        .is_some_and(|conversation| conversation.id() == *conversation_id) =>
+                {
+                    recompute_active_commands(me, ctx);
+                }
+                AcpSessionManagerEvent::PermissionChanged(_)
+                | AcpSessionManagerEvent::ConfigOptionsChanged(_)
+                | AcpSessionManagerEvent::AvailableCommandsChanged(_) => {}
+            },
+        );
+    }
     // Recompute when task data is updated so commands gated on a conversation's task
     // harness (e.g. /continue-locally) appear once the task fetch resolves.
     ctx.subscribe_to_model(
@@ -171,6 +235,7 @@ pub struct SlashCommandDataSourceState {
     cli_subagent_controller: ModelHandle<CLISubagentController>,
     terminal_view_id: EntityId,
     active_commands_by_id: HashMap<SlashCommandId, StaticCommand>,
+    active_dynamic_commands: Vec<DynamicSlashCommand>,
     active_repo_root: Option<PathBuf>,
 }
 impl SlashCommandDataSourceState {
@@ -184,6 +249,7 @@ impl SlashCommandDataSourceState {
             cli_subagent_controller,
             terminal_view_id,
             active_commands_by_id: HashMap::new(),
+            active_dynamic_commands: Vec::new(),
             active_repo_root: None,
         }
     }
@@ -211,10 +277,19 @@ pub trait SlashCommandDataSource {
         self.state().active_commands_by_id.iter()
     }
 
+    fn active_dynamic_commands(&self) -> &[DynamicSlashCommand] {
+        &self.state().active_dynamic_commands
+    }
+
     /// Classifies slash command input consistently across GUI and TUI surfaces.
     fn parse_input(&self, buffer: &str, ctx: &AppContext) -> ParsedSlashCommandInput {
         if !buffer.starts_with('/') {
             return ParsedSlashCommandInput::None;
+        }
+        // Adapter-advertised commands take precedence over static Warp commands with the same
+        // exact slash token. This keeps collisions such as /plan and /compact unambiguous.
+        if let Some(detected) = self.parse_dynamic_command(buffer) {
+            return ParsedSlashCommandInput::DynamicCommand(detected);
         }
         if let Some(detected) = self.parse_slash_command(buffer) {
             return ParsedSlashCommandInput::SlashCommand(detected);
@@ -228,6 +303,10 @@ pub trait SlashCommandDataSource {
             },
             None => ParsedSlashCommandInput::None,
         }
+    }
+
+    fn parse_dynamic_command(&self, buffer: &str) -> Option<DetectedDynamicCommand> {
+        parse_dynamic_command(self.active_dynamic_commands(), buffer)
     }
 
     /// Matches `buffer` against active slash commands, returning the detected command and
@@ -288,17 +367,99 @@ pub trait SlashCommandDataSource {
         }
     }
 
-    /// Replace the active command set. Returns whether the active commands changed.
+    /// Replace the active static and dynamic command sets. Returns whether either set changed.
     fn replace_active_commands(
         &mut self,
         commands: HashMap<SlashCommandId, StaticCommand>,
+        dynamic_commands: Vec<DynamicSlashCommand>,
     ) -> bool {
-        if self.state().active_commands_by_id == commands {
+        if self.state().active_commands_by_id == commands
+            && self.state().active_dynamic_commands == dynamic_commands
+        {
             false
         } else {
-            self.state_mut().active_commands_by_id = commands;
+            let state = self.state_mut();
+            state.active_commands_by_id = commands;
+            state.active_dynamic_commands = dynamic_commands;
             true
         }
+    }
+
+    fn dynamic_commands_for_active_conversation(
+        &self,
+        ctx: &AppContext,
+    ) -> Vec<DynamicSlashCommand> {
+        let Some(conversation_id) = self.active_acp_conversation_id(ctx) else {
+            return Vec::new();
+        };
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        {
+            if !ctx.has_singleton_model::<AcpSessionManager>() {
+                return Vec::new();
+            }
+            AcpSessionManager::as_ref(ctx)
+                .available_commands(conversation_id)
+                .iter()
+                .map(|command| DynamicSlashCommand {
+                    conversation_id,
+                    name: command.name.clone(),
+                    description: command.description.clone(),
+                    input_hint: command.input_hint.clone(),
+                })
+                .collect()
+        }
+        #[cfg(not(all(not(target_family = "wasm"), feature = "local_fs")))]
+        Vec::new()
+    }
+
+    fn active_acp_conversation_id(&self, ctx: &AppContext) -> Option<AIConversationId> {
+        let conversation =
+            BlocklistAIHistoryModel::as_ref(ctx).active_conversation(self.terminal_view_id())?;
+        conversation
+            .backend_identity()
+            .acp_session()
+            .is_some()
+            .then(|| conversation.id())
+    }
+
+    /// Revalidates a dynamic row against the exact active ACP conversation and the manager's
+    /// latest owned snapshot, then returns the text to insert for regular Agent submission.
+    fn dynamic_command_selection_text(
+        &self,
+        command: &DynamicSlashCommand,
+        ctx: &AppContext,
+    ) -> Option<String> {
+        let active_conversation_id = self.active_acp_conversation_id(ctx);
+        let latest_commands = self.dynamic_commands_for_active_conversation(ctx);
+        dynamic_command_selection_text(command, active_conversation_id, &latest_commands)
+    }
+
+    fn is_active_dynamic_command(&self, command: &DynamicSlashCommand, ctx: &AppContext) -> bool {
+        let Some(conversation_id) = self.active_acp_conversation_id(ctx) else {
+            return false;
+        };
+        if conversation_id != command.conversation_id {
+            return false;
+        }
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        {
+            if !ctx.has_singleton_model::<AcpSessionManager>() {
+                return false;
+            }
+            let manager = AcpSessionManager::as_ref(ctx);
+            let token = command.slash_token();
+            manager.is_available_command_input(conversation_id, &token)
+                && manager
+                    .available_commands(conversation_id)
+                    .iter()
+                    .any(|latest| {
+                        latest.name == command.name
+                            && latest.description == command.description
+                            && latest.input_hint == command.input_hint
+                    })
+        }
+        #[cfg(not(all(not(target_family = "wasm"), feature = "local_fs")))]
+        false
     }
 
     /// Availability bits derived only from state shared by both surfaces.
@@ -464,33 +625,30 @@ pub trait SlashCommandDataSource {
     /// compact layout left unset; the caller applies any surface-specific presentation.
     fn match_active_commands(&self, query_text: &str, app: &AppContext) -> Vec<InlineItem> {
         let mut results = Vec::new();
-        for (id, command) in &self.state().active_commands_by_id {
-            let Some(fuzzy_result) = SlashCommandFuzzyMatchResult::try_match(
-                query_text,
-                command.name,
-                None, // Don't match on description for slash commands.
-            ) else {
+        for command in self.active_dynamic_commands() {
+            let name = command.slash_token();
+            let Some((fuzzy_result, score)) = slash_command_match(query_text, &name) else {
                 continue;
             };
-            let score = fuzzy_result.score();
-            // Only include results with score > 25 once the user has started typing a query and is past the first character
-            if query_text.len() > 1 && score <= 25.0 {
+            results.push(
+                InlineItem::from_dynamic_command(command, app)
+                    .with_name_match_result(fuzzy_result.name_match_result)
+                    .with_description_match_result(fuzzy_result.description_match_result)
+                    .with_score(score),
+            );
+        }
+        for (id, command) in &self.state().active_commands_by_id {
+            if static_command_is_shadowed(command, self.active_dynamic_commands()) {
                 continue;
             }
-            // Boost prefix matches so that closer matches (e.g. "new" → "/new")
-            // rank above longer fuzzy matches (e.g. "new" → "/create-new-project").
-            let prefix_boost = prefix_match_bonus(query_text, command.name);
+            let Some((fuzzy_result, score)) = slash_command_match(query_text, command.name) else {
+                continue;
+            };
             results.push(
                 InlineItem::from_slash_command(id, command, app)
                     .with_name_match_result(fuzzy_result.name_match_result)
                     .with_description_match_result(fuzzy_result.description_match_result)
-                    .with_score(
-                        OrderedFloat(score) * SCORE_MULTIPLIER
-                            + OrderedFloat(prefix_boost) * SCORE_MULTIPLIER
-                            // Boost commands with shorter names, if match result is otherwise
-                            // equal.
-                            + OrderedFloat(1. / command.name.len() as f64),
-                    ),
+                    .with_score(score),
             );
         }
         results
@@ -574,8 +732,19 @@ pub trait SlashCommandDataSource {
         let mut active_prioritized_commands = vec![];
         let mut results = vec![];
 
+        for dynamic_command in self
+            .active_dynamic_commands()
+            .iter()
+            .sorted_by_key(|command| std::cmp::Reverse(command.slash_token()))
+        {
+            results.push(InlineItem::from_dynamic_command(dynamic_command, app));
+        }
+
         for (active_command_id, active_command) in self
             .active_commands()
+            .filter(|(_, command)| {
+                !static_command_is_shadowed(command, self.active_dynamic_commands())
+            })
             .sorted_by_key(|(_, command)| std::cmp::Reverse(&command.name))
         {
             if prioritized_commands
@@ -612,6 +781,25 @@ pub trait SlashCommandDataSource {
 /// Returns a value in `[0.0, 100.0]` based on the query's coverage of the name.
 /// An exact match yields the maximum bonus of 100; partial prefix matches yield
 /// a proportionally smaller bonus.
+fn slash_command_match(
+    query_text: &str,
+    name: &str,
+) -> Option<(SlashCommandFuzzyMatchResult, OrderedFloat<f64>)> {
+    let fuzzy_result = SlashCommandFuzzyMatchResult::try_match(
+        query_text, name,
+        None, // Don't match on descriptions for static or adapter-advertised commands.
+    )?;
+    let score = fuzzy_result.score();
+    if query_text.len() > 1 && score <= 25.0 {
+        return None;
+    }
+    let prefix_boost = prefix_match_bonus(query_text, name);
+    let final_score = OrderedFloat(score) * SCORE_MULTIPLIER
+        + OrderedFloat(prefix_boost) * SCORE_MULTIPLIER
+        + OrderedFloat(1. / name.len() as f64);
+    Some((fuzzy_result, final_score))
+}
+
 fn prefix_match_bonus(query: &str, name: &str) -> f64 {
     let name_lower = name.to_lowercase();
     let name_stripped = name_lower.strip_prefix('/').unwrap_or(&name_lower);
@@ -649,6 +837,21 @@ impl InlineItem {
             icon_path: command.supported_surfaces.gui_icon_path(),
             name: command.name.to_owned(),
             description: Some(command.description.to_owned()),
+            font_family: appearance.monospace_font_family(),
+            name_match_result: None,
+            description_match_result: None,
+            score: OrderedFloat(f64::MIN),
+            compact_layout: false,
+        }
+    }
+
+    pub(super) fn from_dynamic_command(command: &DynamicSlashCommand, app: &AppContext) -> Self {
+        let appearance = Appearance::as_ref(app);
+        Self {
+            action: AcceptSlashCommandOrSavedPrompt::DynamicCommand(command.clone()),
+            icon_path: commands::AGENT.supported_surfaces.gui_icon_path(),
+            name: command.slash_token(),
+            description: Some(command.description.clone()),
             font_family: appearance.monospace_font_family(),
             name_match_result: None,
             description_match_result: None,

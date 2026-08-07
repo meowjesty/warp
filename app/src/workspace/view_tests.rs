@@ -413,13 +413,11 @@ fn test_theme_chooser_does_not_suppress_tab_bar_traffic_light_padding() {
     });
 }
 
-/// Regression for account-first onboarding users who select Warp Drive and
-/// conversation history, skip signup, and create an account later. The stored
-/// preferences should remain true while unavailable, then take effect
-/// automatically as account and AI availability change—without an off/on
-/// toggle.
+/// Regression for local-Agent users who select Warp Drive and conversation
+/// history, skip signup, and create an account later. Local history remains
+/// available throughout; Warp Drive unlocks only after account creation.
 #[test]
-fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
+fn test_local_history_remains_available_when_warp_drive_unlocks_after_signup() {
     let _skip_anon_guard = FeatureFlag::SkipFirebaseAnonymousUser.override_enabled(true);
     let _conversation_list_guard =
         FeatureFlag::AgentViewConversationListView.override_enabled(true);
@@ -427,8 +425,7 @@ fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
     App::test((), |mut app| async move {
         initialize_app(&mut app);
 
-        // Preserve the user's onboarding intent while starting logged out with
-        // AI disabled (the account-skipped account-first completion state).
+        // Preserve the user's local Agent onboarding intent while starting logged out.
         app.update(|ctx| {
             WarpDriveSettings::handle(ctx).update(ctx, |settings, ctx| {
                 settings
@@ -442,9 +439,13 @@ fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
                     .set_value(true, ctx)
                     .expect("remember conversation-history preference");
                 settings
+                    .local_agent_enabled
+                    .set_value(true, ctx)
+                    .expect("local Agent remains enabled after skipped signup");
+                settings
                     .is_any_ai_enabled
                     .set_value(false, ctx)
-                    .expect("AI remains disabled after skipped signup");
+                    .expect("Warp-hosted Agent remains disabled");
             });
             let auth_state = AuthStateProvider::as_ref(ctx).get();
             auth_state.set_user(None);
@@ -480,7 +481,7 @@ fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
                 );
                 assert_eq!(
                     left_panel.active_view_availability(ctx),
-                    left_panel::ToolPanelAvailability::RequiresAccount
+                    left_panel::ToolPanelAvailability::Available
                 );
                 drop(left_panel.render(ctx));
             });
@@ -503,8 +504,8 @@ fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
             assert!(*AISettings::as_ref(ctx).show_conversation_history);
             assert!(!WarpDriveSettings::is_warp_drive_available(ctx));
             assert!(!WarpDriveSettings::is_warp_drive_enabled(ctx));
-            assert!(!AISettings::as_ref(ctx).is_conversation_history_available(ctx));
-            assert!(!AISettings::as_ref(ctx).is_conversation_history_enabled(ctx));
+            assert!(AISettings::as_ref(ctx).is_conversation_history_available(ctx));
+            assert!(AISettings::as_ref(ctx).is_conversation_history_enabled(ctx));
         });
 
         // Signing up makes account-backed features available. AuthComplete
@@ -534,11 +535,11 @@ fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
                 workspace
                     .left_panel_views
                     .contains(&ToolPanelView::ConversationListView),
-                "conversation entry remains visible while waiting for AI"
+                "local conversation entry remains visible after signup"
             );
             assert!(!workspace.auth_state.is_anonymous_or_logged_out());
             assert!(WarpDriveSettings::is_warp_drive_enabled(ctx));
-            assert!(!AISettings::as_ref(ctx).is_conversation_history_enabled(ctx));
+            assert!(AISettings::as_ref(ctx).is_conversation_history_enabled(ctx));
             workspace.left_panel_view.update(ctx, |left_panel, ctx| {
                 left_panel.handle_action_with_force_open(&LeftPanelAction::WarpDrive, false, ctx);
                 assert_eq!(
@@ -553,20 +554,19 @@ fn test_tools_panel_preferences_activate_after_signup_and_ai_enablement() {
                 );
                 assert_eq!(
                     left_panel.active_view_availability(ctx),
-                    left_panel::ToolPanelAvailability::RequiresAi
+                    left_panel::ToolPanelAvailability::Available
                 );
                 drop(left_panel.render(ctx));
             });
         });
 
-        // Enabling AI later should make the preserved conversation-history
-        // preference effective through the existing AI-settings subscription.
+        // Reapplying the local Agent setting does not disturb history availability.
         app.update(|ctx| {
             AISettings::handle(ctx).update(ctx, |settings, ctx| {
                 settings
-                    .is_any_ai_enabled
+                    .local_agent_enabled
                     .set_value(true, ctx)
-                    .expect("enable AI");
+                    .expect("enable local Agent");
             });
         });
         workspace.update(&mut app, |workspace, ctx| {

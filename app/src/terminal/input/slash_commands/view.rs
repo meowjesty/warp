@@ -7,7 +7,9 @@ use crate::search::slash_command_menu::SlashCommandId;
 use crate::server::ids::SyncId;
 use crate::terminal::input::buffer_model::InputBufferModel;
 use crate::terminal::input::inline_menu::{InlineMenuEvent, InlineMenuPositioner, InlineMenuView};
-use crate::terminal::input::slash_command_model::{SlashCommandEntryState, SlashCommandModel};
+use crate::terminal::input::slash_command_model::{
+    DynamicSlashCommand, SlashCommandEntryState, SlashCommandModel,
+};
 use crate::terminal::input::slash_commands::{
     AcceptSlashCommandOrSavedPrompt, GuiSlashCommandDataSource, GuiZeroStateDataSource,
     SlashCommandMixer, UpdatedActiveCommands, build_slash_command_mixer, slash_command_query,
@@ -44,6 +46,7 @@ pub enum SlashCommandsEvent {
         id: SlashCommandId,
         cmd_or_ctrl_enter: bool,
     },
+    SelectedDynamicCommand(DynamicSlashCommand),
     /// A skill was selected from the menu. Contains the skill name (for buffer insertion)
     /// and path/bundled_skill_id (for execution context).
     SelectedSkill {
@@ -133,7 +136,8 @@ impl InlineSlashCommandView {
             match model.as_ref(ctx).state().clone() {
                 SlashCommandEntryState::None
                 | SlashCommandEntryState::Composing { .. }
-                | SlashCommandEntryState::SlashCommand(_) => {
+                | SlashCommandEntryState::SlashCommand(_)
+                | SlashCommandEntryState::DynamicCommand(_) => {
                     me.run_query_for_current_slash_filter(ctx);
                 }
                 _ => (),
@@ -195,6 +199,9 @@ impl InlineSlashCommandView {
                     id: *id,
                     cmd_or_ctrl_enter,
                 });
+            }
+            AcceptSlashCommandOrSavedPrompt::DynamicCommand(command) => {
+                ctx.emit(SlashCommandsEvent::SelectedDynamicCommand(command.clone()));
             }
             AcceptSlashCommandOrSavedPrompt::SavedPrompt { id } => {
                 ctx.emit(SlashCommandsEvent::SelectedSavedPrompt { id: *id });

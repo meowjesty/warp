@@ -673,6 +673,11 @@ impl Entity for AgentConversationsModel {
 impl SingletonEntity for AgentConversationsModel {}
 
 impl AgentConversationsModel {
+    fn cloud_fetch_allowed(ctx: &AppContext) -> bool {
+        AppExecutionMode::as_ref(ctx).can_fetch_agent_runs_for_management()
+            && AuthStateProvider::as_ref(ctx).get().is_logged_in()
+    }
+
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
         // If FF not enabled, return an empty model and don't sync any tasks.
         if !FeatureFlag::AgentManagementView.is_enabled() {
@@ -792,7 +797,7 @@ impl AgentConversationsModel {
         // Only sync if we're not in CLI mode
         if matches!(event, AuthManagerEvent::AuthComplete)
             && self.initial_load_state.can_start_cloud_load()
-            && AppExecutionMode::as_ref(ctx).can_fetch_agent_runs_for_management()
+            && Self::cloud_fetch_allowed(ctx)
         {
             self.fetch_ambient_agent_tasks_and_cloud_convo_metadata(ctx);
         }
@@ -894,6 +899,10 @@ impl AgentConversationsModel {
         timestamp: DateTime<Utc>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if !Self::cloud_fetch_allowed(ctx) {
+            return;
+        }
+
         let ai_client = ServerApiProvider::as_ref(ctx).get_ai_client();
 
         // Subtract 1 second to give buffer for clock differences with server
@@ -1116,8 +1125,11 @@ impl AgentConversationsModel {
             .insert(view_id);
         self.update_polling_state(ctx);
 
-        // Flush dirty tasks accumulated while no list surface was open.
-        if let Some(dirty_since) = self.dirty_since.take() {
+        // Flush dirty tasks accumulated while no list surface was open once
+        // hosted task fetching is available.
+        if Self::cloud_fetch_allowed(ctx)
+            && let Some(dirty_since) = self.dirty_since.take()
+        {
             self.fetch_tasks_updated_after(dirty_since, ctx);
         }
     }
@@ -1152,7 +1164,7 @@ impl AgentConversationsModel {
 
     /// Returns true if we should be polling: online, not loading, and active window has the view open.
     fn should_be_polling(&self, ctx: &ModelContext<Self>) -> bool {
-        if !self.initial_load_state.can_poll() {
+        if !Self::cloud_fetch_allowed(ctx) || !self.initial_load_state.can_poll() {
             return false;
         }
 
@@ -1749,6 +1761,10 @@ impl AgentConversationsModel {
 
     /// Consult fetch-state guards and spawn a fetch if allowed.
     fn async_fetch_task(&mut self, task_id: &AmbientAgentTaskId, ctx: &mut ModelContext<Self>) {
+        if !Self::cloud_fetch_allowed(ctx) {
+            return;
+        }
+
         match self.task_fetch_state.get(task_id) {
             Some(TaskFetchState::InFlight) => return,
             Some(TaskFetchState::PermanentlyFailed { at, .. }) => {
@@ -1962,6 +1978,10 @@ impl AgentConversationsModel {
         current_user_uid: &str,
         ctx: &mut ModelContext<Self>,
     ) {
+        if !Self::cloud_fetch_allowed(ctx) {
+            return;
+        }
+
         let ai_client = ServerApiProvider::handle(ctx).as_ref(ctx).get_ai_client();
         let task_filter = self.build_task_list_filter(filters, current_user_uid);
         let current_user_uid = current_user_uid.to_string();

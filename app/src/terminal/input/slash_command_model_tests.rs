@@ -2,7 +2,9 @@ use settings::Setting as _;
 use warp_errors::report_if_error;
 use warpui::{App, SingletonEntity as _};
 
-use super::{ParsedSlashCommandInput, SlashCommandEntryState};
+use super::{
+    DetectedDynamicCommand, DynamicSlashCommand, ParsedSlashCommandInput, SlashCommandEntryState,
+};
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::{QueuedQuery, QueuedQueryModel, QueuedQueryOrigin};
 use crate::search::slash_command_menu::static_commands::commands;
@@ -468,6 +470,27 @@ fn test_detect_command_returns_queue_with_no_argument() {
             );
         });
     });
+}
+
+#[test]
+fn dynamic_command_state_highlights_exact_punctuated_token() {
+    let conversation_id = AIConversationId::new();
+    let state = SlashCommandEntryState::DynamicCommand(DetectedDynamicCommand {
+        command: DynamicSlashCommand {
+            conversation_id,
+            name: "$skill-name".to_owned(),
+            description: "Run a skill".to_owned(),
+            input_hint: Some("<prompt>".to_owned()),
+        },
+        argument: Some("explain this".to_owned()),
+    });
+
+    assert_eq!(
+        state.command_prefix_highlight_len("/$skill-name explain this"),
+        Some("/$skill-name".len())
+    );
+    assert!(state.is_detected_command());
+    assert!(state.is_detected_command_or_skill());
 }
 
 #[test]

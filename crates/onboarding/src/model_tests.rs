@@ -16,14 +16,15 @@ fn add_test_model(app: &mut App) -> ModelHandle<OnboardingStateModel> {
 }
 
 fn add_model(app: &mut App) -> ModelHandle<OnboardingStateModel> {
-    app.add_model(|_| {
-        OnboardingStateModel::new(
-            Vec::new(),
-            LLMId::from("auto"),
-            false,
-            true,
-            OnboardingAuthState::FreeUser,
-        )
+    add_model_with_auth(app, OnboardingAuthState::FreeUser)
+}
+
+fn add_model_with_auth(
+    app: &mut App,
+    auth_state: OnboardingAuthState,
+) -> ModelHandle<OnboardingStateModel> {
+    app.add_model(move |_| {
+        OnboardingStateModel::new(Vec::new(), LLMId::from("auto"), false, true, auth_state)
     })
 }
 
@@ -39,6 +40,12 @@ fn account_first_path_is_linear_and_reversible() {
         let model = add_test_model(&mut app);
 
         model.update(&mut app, |model, ctx| model.next(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::AiSetup);
+
+        model.update(&mut app, |model, ctx| {
+            model.set_ai_setup_choice(AiSetupChoice::Codex, ctx);
+            model.next(ctx);
+        });
         assert_eq!(step(&app, &model), OnboardingStep::Customize);
 
         model.update(&mut app, |model, ctx| model.next(ctx));
@@ -48,7 +55,32 @@ fn account_first_path_is_linear_and_reversible() {
         assert_eq!(step(&app, &model), OnboardingStep::Customize);
 
         model.update(&mut app, |model, ctx| model.back(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::AiSetup);
+
+        model.update(&mut app, |model, ctx| model.back(ctx));
         assert_eq!(step(&app, &model), OnboardingStep::Intro);
+    });
+}
+
+#[test]
+fn account_first_third_party_choice_keeps_cli_agent_path() {
+    let _account_first = FeatureFlag::AccountFirstOnboarding.override_enabled(true);
+    App::test((), |mut app| async move {
+        let model = add_test_model(&mut app);
+        model.update(&mut app, |model, ctx| {
+            model.next(ctx); // Intro → AiSetup
+            model.set_ai_setup_choice(AiSetupChoice::ThirdParty, ctx);
+            model.next(ctx); // AiSetup → ThirdParty
+        });
+        assert_eq!(step(&app, &model), OnboardingStep::ThirdParty);
+        assert_eq!(model.read(&app, |model, _| model.progress()), (2, 5));
+
+        model.update(&mut app, |model, ctx| model.next(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::Customize);
+        assert_eq!(model.read(&app, |model, _| model.progress()), (3, 5));
+
+        model.update(&mut app, |model, ctx| model.back(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::ThirdParty);
     });
 }
 
@@ -102,14 +134,15 @@ fn post_auth_offer_supports_back_to_theme_and_no_direct_next() {
 }
 
 #[test]
-fn account_first_path_uses_three_step_progress() {
+fn account_first_path_uses_four_step_progress() {
     let _account_first = FeatureFlag::AccountFirstOnboarding.override_enabled(true);
     App::test((), |mut app| async move {
         let model = add_test_model(&mut app);
         let cases = [
-            (OnboardingStep::Intro, (0, 3)),
-            (OnboardingStep::Customize, (0, 3)),
-            (OnboardingStep::ThemePicker, (1, 3)),
+            (OnboardingStep::Intro, (0, 4)),
+            (OnboardingStep::AiSetup, (1, 4)),
+            (OnboardingStep::Customize, (2, 4)),
+            (OnboardingStep::ThemePicker, (3, 4)),
         ];
 
         for (target, expected) in cases {
@@ -181,6 +214,88 @@ fn agent_path_routes_through_ai_setup() {
         assert_eq!(step(&app, &model), OnboardingStep::AiSetup);
         model.update(&mut app, |model, ctx| model.back(ctx));
         assert_eq!(step(&app, &model), OnboardingStep::Intention);
+    });
+}
+
+#[test]
+fn codex_choice_routes_directly_to_customize_and_back() {
+    let _flag = FeatureFlag::OpenWarpNewSettingsModes.override_enabled(true);
+    App::test((), |mut app| async move {
+        let model = add_test_model(&mut app);
+
+        model.update(&mut app, |model, ctx| {
+            model.next(ctx); // Intro → Intention
+            model.next(ctx); // Intention → AiSetup
+            model.set_ai_setup_choice(AiSetupChoice::Codex, ctx);
+        });
+        assert_eq!(step(&app, &model), OnboardingStep::AiSetup);
+        assert_eq!(model.read(&app, |model, _| model.progress()), (1, 4));
+
+        model.update(&mut app, |model, ctx| model.next(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::Customize);
+        assert_eq!(model.read(&app, |model, _| model.progress()), (2, 4));
+
+        model.update(&mut app, |model, ctx| model.next(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::ThemePicker);
+        assert_eq!(model.read(&app, |model, _| model.progress()), (3, 4));
+
+        model.update(&mut app, |model, ctx| model.back(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::Customize);
+        model.update(&mut app, |model, ctx| model.back(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::AiSetup);
+        model.update(&mut app, |model, ctx| model.back(ctx));
+        assert_eq!(step(&app, &model), OnboardingStep::Intention);
+    });
+}
+
+#[test]
+fn codex_choice_is_preserved_in_selected_settings() {
+    let _flag = FeatureFlag::OpenWarpNewSettingsModes.override_enabled(true);
+    App::test((), |mut app| async move {
+        let model = add_test_model(&mut app);
+        model.update(&mut app, |model, ctx| {
+            model.set_ai_setup_choice(AiSetupChoice::ThirdParty, ctx);
+            model.set_ai_setup_choice(AiSetupChoice::Codex, ctx);
+        });
+
+        model.read(&app, |model, _| {
+            let SelectedSettings::AgentDrivenDevelopment {
+                ai_setup_choice,
+                agent_settings,
+                ..
+            } = model.settings()
+            else {
+                panic!("Codex should preserve the agent-driven intention");
+            };
+            assert_eq!(ai_setup_choice, AiSetupChoice::Codex);
+            assert!(!agent_settings.disable_oz);
+            assert!(model.settings().is_codex_setup());
+            assert!(!model.settings().is_warp_agent_setup());
+            assert!(!model.settings().is_third_party_setup());
+        });
+    });
+}
+
+#[test]
+fn codex_choice_has_stable_telemetry_value() {
+    assert_eq!(AiSetupChoice::Codex.to_string(), "codex");
+}
+
+#[test]
+fn codex_local_agent_intent_stays_enabled_without_account() {
+    let _flag = FeatureFlag::OpenWarpNewSettingsModes.override_enabled(true);
+    App::test((), |mut app| async move {
+        app.update(MockTelemetryContextProvider::register);
+        let model = add_model_with_auth(&mut app, OnboardingAuthState::LoggedOut);
+        model.update(&mut app, |model, ctx| {
+            model.set_ai_setup_choice(AiSetupChoice::Codex, ctx)
+        });
+
+        model.read(&app, |model, _| {
+            assert_eq!(model.auth_state(), OnboardingAuthState::LoggedOut);
+            assert!(model.settings().is_codex_setup());
+            assert!(model.settings().is_ai_enabled());
+        });
     });
 }
 
@@ -338,6 +453,12 @@ fn agent_intent_keeps_ai_enabled_for_any_setup_choice() {
         let model = add_test_model(&mut app);
 
         // Default agent intention + "Use Warp Agent" enables AI.
+        model.read(&app, |model, _| assert!(model.settings().is_ai_enabled()));
+
+        // Local Codex keeps the native Agent surface enabled.
+        model.update(&mut app, |model, ctx| {
+            model.set_ai_setup_choice(AiSetupChoice::Codex, ctx)
+        });
         model.read(&app, |model, _| assert!(model.settings().is_ai_enabled()));
 
         // "Use third party agents" still keeps AI enabled: agent intent always

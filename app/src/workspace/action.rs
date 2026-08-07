@@ -23,6 +23,7 @@ use crate::ai::agent::api::ServerConversationToken;
 use crate::ai::agent::conversation::AIAgentHarness;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::ambient_agents::AmbientAgentTaskId;
+use crate::ai::backend::AgentBackend;
 use crate::ai::blocklist::PendingAttachment;
 use crate::ai::document::ai_document_model::{AIDocumentId, AIDocumentVersion};
 use crate::auth::auth_manager::LoginGatedFeature;
@@ -561,6 +562,15 @@ pub enum WorkspaceAction {
     /// Start a new AI conversation in a terminal view. This sets the pending query state
     /// to default and focuses the terminal view.
     StartNewConversation {
+        terminal_view_id: EntityId,
+    },
+    /// Select a backend for future Agent conversations and start a fresh conversation.
+    SelectAgentBackend {
+        terminal_view_id: EntityId,
+        backend: AgentBackend,
+    },
+    /// Ensure the current device-local Codex launch tuple has been explicitly confirmed.
+    ConfirmAcpLaunch {
         terminal_view_id: EntityId,
     },
     /// Jump to the terminal pane of the most recent agent toast
@@ -1160,6 +1170,8 @@ impl WorkspaceAction {
             | ClearTabMultiSelection
             | CancelActiveRename
             | StartNewConversation { .. }
+            | SelectAgentBackend { .. }
+            | ConfirmAcpLaunch { .. }
             | UndoRevertInCodeReviewPane { .. }
             | JumpToLatestToast
             | NavigatePrevPaneOrPanel

@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use warp_multi_agent_api as api;
 
-use super::{AgentConversation, AgentConversationData, AgentConversationSummary, ModelTokenUsage};
+use super::{
+    AcpAgentId, AgentConversation, AgentConversationData, AgentConversationSummary,
+    ModelTokenUsage, PersistedAgentBackendIdentity,
+};
 
 fn parentless_task(id: &str, message_count: usize) -> api::Task {
     api::Task {
@@ -226,6 +229,7 @@ fn summary_roundtrips_through_json() {
 fn agent_conversation_data_roundtrips_last_event_sequence() {
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,
@@ -251,6 +255,44 @@ fn agent_conversation_data_roundtrips_last_event_sequence() {
 }
 
 #[test]
+fn legacy_agent_conversation_data_defaults_to_hosted_backend() {
+    let data: AgentConversationData =
+        serde_json::from_str(r#"{"server_conversation_token":"hosted-token"}"#)
+            .expect("legacy rows must deserialize");
+
+    assert_eq!(
+        data.backend_identity,
+        PersistedAgentBackendIdentity::WarpHosted
+    );
+}
+
+#[test]
+fn agent_conversation_data_roundtrips_acp_backend_and_session() {
+    let data = AgentConversationData {
+        backend_identity: PersistedAgentBackendIdentity::Acp {
+            agent_id: AcpAgentId::new("codex"),
+            session_id: Some("opaque-session".to_string()),
+        },
+        ..Default::default()
+    };
+
+    let json = serde_json::to_string(&data).expect("serialize ACP conversation data");
+    let roundtripped: AgentConversationData =
+        serde_json::from_str(&json).expect("deserialize ACP conversation data");
+
+    assert_eq!(roundtripped.backend_identity, data.backend_identity);
+    assert!(json.contains("backend_identity"));
+    assert!(!json.contains("server_conversation_token\":\"opaque-session"));
+}
+
+#[test]
+fn hosted_backend_identity_is_omitted_from_new_json() {
+    let json = serde_json::to_string(&AgentConversationData::default()).expect("serialize");
+
+    assert!(!json.contains("backend_identity"));
+}
+
+#[test]
 fn agent_conversation_data_accepts_legacy_orchestration_avatar_id() {
     let legacy_json = r#"{"orchestration_avatar_id":"orbit"}"#;
     let data: AgentConversationData =
@@ -263,6 +305,7 @@ fn agent_conversation_data_accepts_legacy_orchestration_avatar_id() {
 fn agent_conversation_data_roundtrips_remote_child_marker() {
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,
@@ -287,6 +330,7 @@ fn agent_conversation_data_roundtrips_remote_child_marker() {
 fn agent_conversation_data_roundtrips_optimistic_root_marker() {
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,
@@ -323,6 +367,7 @@ fn agent_conversation_data_deserializes_legacy_payload_without_last_event_sequen
 fn agent_conversation_data_skips_serializing_none_last_event_sequence() {
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,
@@ -349,6 +394,7 @@ fn agent_conversation_data_skips_serializing_none_last_event_sequence() {
 fn agent_conversation_data_roundtrips_pinned() {
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,
@@ -373,6 +419,7 @@ fn agent_conversation_data_roundtrips_pinned() {
 fn agent_conversation_data_skips_serializing_unpinned() {
     let data = AgentConversationData {
         server_conversation_token: None,
+        backend_identity: Default::default(),
         conversation_usage_metadata: None,
         reverted_action_ids: None,
         forked_from_server_conversation_token: None,

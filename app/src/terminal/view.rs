@@ -16984,6 +16984,8 @@ impl TerminalView {
                 if let Some(ai_metadata) = rich_content.ai_block_metadata() {
                     // Find the corresponding AIBlock that has the same entity ID.
                     if ai_metadata.ai_block_handle.id() == *rich_content_view_id {
+                        let can_preserve_backend_context = BlocklistAIHistoryModel::as_ref(ctx)
+                            .can_conversation_be_forked(&ai_metadata.conversation_id);
                         // Add the common copying actions
                         items.extend(self.ai_block_copying_menu_items(
                             *rich_content_view_id,
@@ -16994,7 +16996,7 @@ impl TerminalView {
                         ));
 
                         // Add fork option for conversation management
-                        if !cfg!(target_family = "wasm") {
+                        if !cfg!(target_family = "wasm") && can_preserve_backend_context {
                             let fork_label = fork_label_for_query(
                                 &ai_metadata
                                     .ai_block_handle
@@ -17031,6 +17033,7 @@ impl TerminalView {
                         // We can't revert restored blocks since we don't restore the full diff
                         if FeatureFlag::RevertToCheckpoints.is_enabled()
                             && !ai_metadata.ai_block_handle.as_ref(ctx).is_restored()
+                            && can_preserve_backend_context
                         {
                             items.push(
                                 MenuItemFields::new("Rewind to before here")
@@ -24832,6 +24835,17 @@ impl TerminalView {
         conversation_id: AIConversationId,
         ctx: &mut ViewContext<Self>,
     ) {
+        let is_local_acp = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .is_some_and(|conversation| !conversation.backend_identity().is_warp_hosted());
+        if is_local_acp {
+            self.show_error_toast(
+                "Rewind is not yet available for local Codex conversations.".to_string(),
+                ctx,
+            );
+            return;
+        }
+
         // First, cancel any in-progress conversation
         self.ai_controller.update(ctx, |controller, ctx| {
             controller.cancel_conversation_progress(

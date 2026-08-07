@@ -16,8 +16,10 @@ use super::{
     HAS_COMPLETED_ONBOARDING_KEY, NewWorkspaceSource, RootView, WorkspaceArgs,
     has_completed_local_onboarding, offer_variant_for_account_class,
     refresh_pending_onboarding_choices, requires_post_onboarding_login,
+    should_mount_logged_out_workspace,
 };
 use crate::GlobalResourceHandles;
+use crate::ai::backend::{AgentBackendAvailability, BackendUnavailableReason};
 use crate::appearance::Appearance;
 use crate::auth::AuthStateProvider;
 use crate::auth::auth_manager::AuthManager;
@@ -76,21 +78,40 @@ fn set_local_onboarding_completed(app: &mut App, completed: bool) {
 }
 
 #[test]
-fn account_first_requires_login_even_without_ai_or_drive_settings() {
-    let _account_first = FeatureFlag::AccountFirstOnboarding.override_enabled(true);
-
-    assert!(requires_post_onboarding_login(false, false, false));
-    assert!(!requires_post_onboarding_login(true, false, false));
+fn logged_out_native_startup_mounts_workspace_after_onboarding() {
+    assert!(!should_mount_logged_out_workspace(
+        true,
+        AgentBackendAvailability::LocalAvailable,
+    ));
+    assert!(should_mount_logged_out_workspace(
+        false,
+        AgentBackendAvailability::LocalAvailable,
+    ));
+    assert!(!should_mount_logged_out_workspace(
+        false,
+        AgentBackendAvailability::Unavailable(BackendUnavailableReason::LocalProcessesUnsupported,),
+    ));
 }
 
 #[test]
-fn fallback_flow_only_requires_login_for_account_backed_settings() {
+fn account_first_only_requires_login_for_hosted_choices() {
+    let _account_first = FeatureFlag::AccountFirstOnboarding.override_enabled(true);
+
+    assert!(!requires_post_onboarding_login(false, false, false));
+    assert!(requires_post_onboarding_login(false, true, false));
+    assert!(requires_post_onboarding_login(false, false, true));
+    assert!(!requires_post_onboarding_login(true, true, true));
+}
+
+#[test]
+fn fallback_flow_only_requires_login_for_hosted_settings() {
     let _account_first = FeatureFlag::AccountFirstOnboarding.override_enabled(false);
     let _settings_modes = FeatureFlag::OpenWarpNewSettingsModes.override_enabled(true);
 
     assert!(!requires_post_onboarding_login(false, false, false));
     assert!(requires_post_onboarding_login(false, true, false));
     assert!(requires_post_onboarding_login(false, false, true));
+    assert!(!requires_post_onboarding_login(true, true, true));
 }
 
 #[test]

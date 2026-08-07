@@ -5,6 +5,8 @@ use warpui::{AppContext, EntityId, SingletonEntity};
 
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_conversations_model::AgentConversationsModel;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::ai::backend::local_acp::AcpSessionManager;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 use crate::server::server_api::ServerApiProvider;
 
@@ -16,6 +18,13 @@ pub fn delete_conversation(
 ) {
     let server_conversation_token = get_server_conversation_token(&conversation_id, ctx);
     let server_api = ServerApiProvider::as_ref(ctx).get_ai_client();
+
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    if ctx.has_singleton_model::<AcpSessionManager>() {
+        AcpSessionManager::handle(ctx).update(ctx, |manager, ctx| {
+            manager.shutdown_session(conversation_id, ctx);
+        });
+    }
 
     BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, model_ctx| {
         history.delete_conversation(conversation_id, terminal_view_id, model_ctx);

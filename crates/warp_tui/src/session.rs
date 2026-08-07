@@ -2,7 +2,7 @@
 //!
 //! [`run`] boots the real headless Warp app via [`warp::run_tui`]. Once shared
 //! initialization is done, the mount built here starts the TUI driver and
-//! defers creating the first terminal session until login.
+//! creates the first local terminal session regardless of Warp account state.
 
 use std::io::{self, IsTerminal as _, Read as _};
 
@@ -14,7 +14,7 @@ use clap::error::ErrorKind;
 use inquire::{InquireError, Password, PasswordDisplayMode};
 use warp::settings::{TuiThemeSettings, TuiVoiceSettings, TuiVoiceSettingsChangedEvent};
 use warp::tui_export::{AIConversationAutoexecuteMode, Appearance, ServerConversationToken};
-use warp::{TuiLoginEvent, TuiLoginModel, TuiLoginPhase};
+use warp::{TuiLoginEvent, TuiLoginModel, TuiLoginPhase, begin_tui_warp_login};
 use warp_core::channel::ChannelState;
 use warp_core::telemetry::TelemetryEvent as _;
 use warp_errors::report_error;
@@ -30,7 +30,8 @@ use crate::session_registry::{TuiSessions, TuiSessionsEvent};
 use crate::telemetry::TuiStartupTelemetryEvent;
 use crate::terminal_background::TuiHostTerminalBackground;
 use crate::terminal_session_view::{
-    TuiConversationRestoreOrigin, TuiConversationRestoreTarget, tui_resume_shell_command,
+    TuiConversationRestoreOrigin, TuiConversationRestoreTarget, TuiTerminalSessionView,
+    tui_resume_shell_command,
 };
 use crate::voice_input::requires_modifier_key_reporting;
 
@@ -83,6 +84,26 @@ enum ProviderApiKeyCommand {
     Clear {
         provider: LLMProvider,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupAccountAction {
+    StayLocal,
+    ShowHostedLogin,
+    BeginHostedLogin,
+    RestoreResume,
+}
+
+fn startup_account_action(phase: &TuiLoginPhase, has_pending_resume: bool) -> StartupAccountAction {
+    match (phase, has_pending_resume) {
+        (TuiLoginPhase::LoggedOut, false) | (TuiLoginPhase::LoggedIn, false) => {
+            StartupAccountAction::StayLocal
+        }
+        (TuiLoginPhase::LoggedOut, true) => StartupAccountAction::BeginHostedLogin,
+        (TuiLoginPhase::LoggedIn, true) => StartupAccountAction::RestoreResume,
+        (TuiLoginPhase::AwaitingLogin { .. }, _) => StartupAccountAction::ShowHostedLogin,
+        (TuiLoginPhase::Failed { .. }, _) => StartupAccountAction::StayLocal,
+    }
 }
 
 /// Reads a provider API key from a masked TTY prompt or, when stdin is piped,
@@ -213,7 +234,7 @@ pub fn run() -> Result<()> {
     result
 }
 
-/// Creates the login-gated root and starts the headless draw and input driver.
+/// Creates the local-first root, initial terminal, and headless draw/input driver.
 fn init(
     resume_token: Option<ServerConversationToken>,
     default_autoexecute_mode: AIConversationAutoexecuteMode,
@@ -256,6 +277,7 @@ fn init(
         Some(probe),
     ) {
         Ok(driver) => {
+            let has_pending_resume = resume_token.is_some();
             let sessions = ctx.add_singleton_model(|_| {
                 TuiSessions::new(driver, exit_summary, resume_token, default_autoexecute_mode)
             });
@@ -281,24 +303,32 @@ fn init(
             });
             let orchestration = TuiOrchestrationModel::register(ctx);
             TuiSessions::wire_orchestration(&sessions, &orchestration, ctx);
+            let initial_terminal = create_initial_terminal_session(&sessions, &root, ctx);
             let sessions_for_login = sessions.clone();
             let root_for_login = root.clone();
+            let terminal_for_login = initial_terminal.clone();
             let login_model = TuiLoginModel::handle(ctx);
             ctx.subscribe_to_model(&login_model, move |_, event, ctx| match event {
                 TuiLoginEvent::PhaseChanged => {
-                    root_for_login.update(ctx, |_, ctx| ctx.notify());
+                    project_account_phase(&root_for_login, ctx);
                 }
                 TuiLoginEvent::LoggedIn => {
-                    create_terminal_session_after_login(&sessions_for_login, &root_for_login, ctx)
+                    restore_pending_resume_token(&sessions_for_login, &terminal_for_login, ctx)
                 }
                 TuiLoginEvent::LoggedOut => {
-                    root_for_login.update(ctx, |root, ctx| root.show_auth(ctx));
-                    sessions_for_login.update(ctx, |sessions, ctx| sessions.clear(ctx));
+                    root_for_login.update(ctx, |root, ctx| root.show_terminal(ctx));
                 }
             });
-            if matches!(TuiLoginModel::as_ref(ctx).phase(), TuiLoginPhase::LoggedIn) {
-                // Already authenticated at mount: create the first session now.
-                create_terminal_session_after_login(&sessions, &root, ctx);
+
+            match startup_account_action(TuiLoginModel::as_ref(ctx).phase(), has_pending_resume) {
+                StartupAccountAction::StayLocal => {}
+                StartupAccountAction::ShowHostedLogin => {
+                    root.update(ctx, |root, ctx| root.show_auth(ctx));
+                }
+                StartupAccountAction::BeginHostedLogin => begin_tui_warp_login(ctx),
+                StartupAccountAction::RestoreResume => {
+                    restore_pending_resume_token(&sessions, &initial_terminal, ctx);
+                }
             }
         }
         Err(error) => {
@@ -309,17 +339,26 @@ fn init(
     }
 }
 
-/// Creates the focused bootstrap session and restores the requested conversation.
-fn create_terminal_session_after_login(
+fn project_account_phase(root: &ViewHandle<RootTuiView>, ctx: &mut AppContext) {
+    match TuiLoginModel::as_ref(ctx).phase() {
+        TuiLoginPhase::LoggedOut | TuiLoginPhase::LoggedIn => {
+            root.update(ctx, |root, ctx| root.show_terminal(ctx));
+        }
+        TuiLoginPhase::AwaitingLogin { .. } => {
+            root.update(ctx, |root, ctx| root.show_auth(ctx));
+        }
+        TuiLoginPhase::Failed { .. } => {
+            root.update(ctx, |root, ctx| root.show_terminal(ctx));
+        }
+    }
+}
+
+/// Creates the focused bootstrap terminal independently of Warp account state.
+fn create_initial_terminal_session(
     sessions: &ModelHandle<TuiSessions>,
     root: &ViewHandle<RootTuiView>,
     ctx: &mut AppContext,
-) {
-    if sessions.read(ctx, |sessions, _| !sessions.is_empty()) {
-        return;
-    }
-
-    let resume_token = sessions.update(ctx, |sessions, _| sessions.take_resume_token());
+) -> ViewHandle<TuiTerminalSessionView> {
     let window_id = root.window_id(ctx);
     let (_, surface) = TuiSessions::create_local_terminal_session(
         sessions,
@@ -331,6 +370,16 @@ fn create_terminal_session_after_login(
     surface.update(ctx, |view, ctx| {
         view.enable_cli_agent_osc_event_publishing(ctx);
     });
+    root.update(ctx, |root, ctx| root.show_terminal(ctx));
+    surface
+}
+
+fn restore_pending_resume_token(
+    sessions: &ModelHandle<TuiSessions>,
+    surface: &ViewHandle<TuiTerminalSessionView>,
+    ctx: &mut AppContext,
+) {
+    let resume_token = sessions.update(ctx, |sessions, _| sessions.take_resume_token());
     if let Some(token) = resume_token {
         surface.update(ctx, |view, ctx| {
             view.restore_conversation(
@@ -340,7 +389,6 @@ fn create_terminal_session_after_login(
             );
         });
     }
-    root.update(ctx, |root, ctx| root.show_terminal(ctx));
 }
 
 #[cfg(test)]

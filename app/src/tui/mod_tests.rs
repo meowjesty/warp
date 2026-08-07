@@ -4,8 +4,8 @@ use std::rc::Rc;
 use warpui::{App, SingletonEntity};
 
 use super::{
-    TuiLoginEvent, TuiLoginModel, TuiLoginPhase, handle_auth_manager_event, set_logged_out_phase,
-    set_login_phase, tui_verification_url,
+    TuiLoginEvent, TuiLoginModel, TuiLoginPhase, TuiUserInfoSnapshot, handle_auth_manager_event,
+    set_logged_out_phase, set_login_phase, tui_verification_url,
 };
 use crate::auth::auth_manager::AuthManagerEvent;
 use crate::server::server_api::auth::UserAuthenticationError;
@@ -74,6 +74,31 @@ fn stores_device_fallback_before_opening_browser() {
 }
 
 #[test]
+fn auth_failure_does_not_gate_an_idle_logged_out_tui() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(|_| TuiLoginModel {
+            phase: TuiLoginPhase::LoggedOut,
+        });
+
+        app.update(|ctx| {
+            handle_auth_manager_event(
+                &AuthManagerEvent::AuthFailed(UserAuthenticationError::DeviceCodeRequestTimedOut {
+                    attempts: 2,
+                }),
+                ctx,
+            );
+        });
+
+        app.read(|ctx| {
+            assert_eq!(
+                TuiLoginModel::as_ref(ctx).phase(),
+                &TuiLoginPhase::LoggedOut
+            );
+        });
+    });
+}
+
+#[test]
 fn renders_device_code_request_timeout_without_id_token_prefix() {
     App::test((), |mut app| async move {
         app.add_singleton_model(|_| TuiLoginModel {
@@ -102,14 +127,47 @@ fn renders_device_code_request_timeout_without_id_token_prefix() {
         });
     });
 }
+
+#[test]
+fn logged_out_phase_remains_idle_until_login_is_explicitly_requested() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(|_| TuiLoginModel {
+            phase: TuiLoginPhase::LoggedOut,
+        });
+
+        app.read(|ctx| {
+            assert_eq!(
+                TuiLoginModel::as_ref(ctx).phase(),
+                &TuiLoginPhase::LoggedOut
+            );
+        });
+
+        app.update(|ctx| {
+            set_login_phase(
+                ctx,
+                TuiLoginPhase::AwaitingLogin {
+                    verification_uri: None,
+                    user_code: None,
+                },
+            );
+        });
+        app.read(|ctx| {
+            assert!(matches!(
+                TuiLoginModel::as_ref(ctx).phase(),
+                TuiLoginPhase::AwaitingLogin {
+                    verification_uri: None,
+                    user_code: None,
+                }
+            ));
+        });
+    });
+}
+
 #[test]
 fn emits_logged_in_event_when_login_completes() {
     App::test((), |mut app| async move {
         app.add_singleton_model(|_| TuiLoginModel {
-            phase: TuiLoginPhase::AwaitingLogin {
-                verification_uri: None,
-                user_code: None,
-            },
+            phase: TuiLoginPhase::LoggedOut,
         });
 
         let logged_in_events = Rc::new(Cell::new(0));
@@ -177,13 +235,24 @@ fn emits_logged_out_event_and_resets_login_details() {
 
         assert_eq!(logged_out_events.get(), 1);
         app.read(|ctx| {
-            assert!(matches!(
+            assert_eq!(
                 TuiLoginModel::as_ref(ctx).phase(),
-                TuiLoginPhase::AwaitingLogin {
-                    verification_uri: None,
-                    user_code: None,
-                }
-            ));
+                &TuiLoginPhase::LoggedOut
+            );
         });
     });
+}
+
+#[test]
+fn logged_out_user_info_redacts_cached_account_fields() {
+    let snapshot = TuiUserInfoSnapshot {
+        is_logged_in: false,
+        username: Some("Cached User".to_owned()),
+        email: Some("cached@example.com".to_owned()),
+        user_id: Some("cached-user-id".to_owned()),
+        org: Some("Cached Organization".to_owned()),
+    }
+    .redact_logged_out_fields();
+
+    assert_eq!(snapshot, TuiUserInfoSnapshot::default());
 }

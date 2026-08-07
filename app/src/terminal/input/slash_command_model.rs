@@ -35,6 +35,26 @@ pub struct DetectedCommand {
 
 /// A detected skill command in the input buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicSlashCommand {
+    pub conversation_id: crate::ai::agent::conversation::AIConversationId,
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
+impl DynamicSlashCommand {
+    pub fn slash_token(&self) -> String {
+        format!("/{}", self.name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedDynamicCommand {
+    pub command: DynamicSlashCommand,
+    pub argument: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedSkillCommand {
     /// Either a path or a bundled_skill_id which uniquely identifies the skill
     pub reference: SkillReference,
@@ -58,6 +78,8 @@ pub enum ParsedSlashCommandInput {
     },
     /// A valid static slash command is entered in the input.
     SlashCommand(DetectedCommand),
+    /// A valid adapter-advertised ACP slash command is entered in the input.
+    DynamicCommand(DetectedDynamicCommand),
     /// A valid skill command is entered in the input.
     SkillCommand(DetectedSkillCommand),
 }
@@ -73,6 +95,8 @@ pub enum SlashCommandEntryState {
     },
     /// A valid slash command is entered in the input.
     SlashCommand(DetectedCommand),
+    /// A valid adapter-advertised ACP slash command is entered in the input.
+    DynamicCommand(DetectedDynamicCommand),
     /// A valid skill command is entered in the input.
     SkillCommand(DetectedSkillCommand),
 }
@@ -89,12 +113,15 @@ impl SlashCommandEntryState {
 
     /// Returns `true` if this state has a detected slash command.
     pub fn is_detected_command(&self) -> bool {
-        matches!(self, Self::SlashCommand(_))
+        matches!(self, Self::SlashCommand(_) | Self::DynamicCommand(_))
     }
 
     /// Returns `true` if a slash command or skill command has been detected.
     pub fn is_detected_command_or_skill(&self) -> bool {
-        matches!(self, Self::SlashCommand(_) | Self::SkillCommand(_))
+        matches!(
+            self,
+            Self::SlashCommand(_) | Self::DynamicCommand(_) | Self::SkillCommand(_)
+        )
     }
 
     /// Returns the byte length of the command prefix that should be highlighted
@@ -104,6 +131,10 @@ impl SlashCommandEntryState {
             SlashCommandEntryState::SlashCommand(detected) => buffer_text
                 .starts_with(detected.command.name)
                 .then_some(detected.command.name.len()),
+            SlashCommandEntryState::DynamicCommand(detected) => {
+                let token = detected.command.slash_token();
+                buffer_text.starts_with(&token).then_some(token.len())
+            }
             SlashCommandEntryState::SkillCommand(detected) => {
                 // Skill name doesn't include the leading '/', so we prefix it for matching.
                 let prefix_len = 1 + detected.name.len();
@@ -256,6 +287,9 @@ impl SlashCommandModel {
             ParsedSlashCommandInput::SlashCommand(detected) => {
                 SlashCommandEntryState::SlashCommand(detected)
             }
+            ParsedSlashCommandInput::DynamicCommand(detected) => {
+                SlashCommandEntryState::DynamicCommand(detected)
+            }
             ParsedSlashCommandInput::SkillCommand(detected) => {
                 SlashCommandEntryState::SkillCommand(detected)
             }
@@ -333,6 +367,22 @@ impl SlashCommandModel {
                     });
                 }
                 self.state = SlashCommandEntryState::SlashCommand(detected_command);
+            }
+            ParsedSlashCommandInput::DynamicCommand(detected_command) => {
+                if let SlashCommandEntryState::DynamicCommand(old_detected_command) = &self.state
+                    && *old_detected_command == detected_command
+                {
+                    return;
+                }
+
+                self.ai_input_model.update(ctx, |input_model, ctx| {
+                    input_model.set_input_type(
+                        InputType::AI,
+                        Some(InputTypeAutoDetectionSource::SlashCommand),
+                        ctx,
+                    );
+                });
+                self.state = SlashCommandEntryState::DynamicCommand(detected_command);
             }
             ParsedSlashCommandInput::SkillCommand(detected_skill) => {
                 if let SlashCommandEntryState::SkillCommand(old_detected_skill) = &self.state

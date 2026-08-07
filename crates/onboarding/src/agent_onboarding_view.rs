@@ -208,9 +208,7 @@ impl AgentOnboardingView {
             Some(ctx.add_typed_action_view(move |_| IntentionSlide::new(onboarding_state)))
         };
 
-        let ai_setup_slide = if account_first {
-            None
-        } else {
+        let ai_setup_slide = {
             let onboarding_state = onboarding_state.clone();
             Some(ctx.add_typed_action_view(move |_| AiSetupSlide::new(onboarding_state)))
         };

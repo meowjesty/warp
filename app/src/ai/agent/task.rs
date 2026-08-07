@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use field_mask::{FieldMaskError, FieldMaskOperation};
 use helper::{MessageExt, SubagentExt, ToolCallExt};
 use itertools::Itertools;
-use prost_types::FieldMask;
+use prost_types::{FieldMask, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use warp_errors::report_error;
@@ -25,9 +25,10 @@ use super::api::{
 use super::comment::CodeReview;
 use super::conversation::{context_in_exchanges, update_todo_list_from_todo_op};
 use super::{
-    AIAgentContext, AIAgentExchange, AIAgentExchangeId, AIAgentOutput, AIAgentOutputMessage,
-    AIAgentOutputStatus, MaybeAIAgentOutputMessage, MessageId, MessageToAIAgentOutputMessageError,
-    Shared,
+    AIAgentContext, AIAgentExchange, AIAgentExchangeId, AIAgentInput, AIAgentOutput,
+    AIAgentOutputMessage, AIAgentOutputMessageType, AIAgentOutputStatus, CancellationReason,
+    FinishedAIAgentOutput, MaybeAIAgentOutputMessage, MessageId,
+    MessageToAIAgentOutputMessageError, RenderableAIError, Shared,
 };
 use crate::AIAgentTodoList;
 use crate::ai::document::ai_document_model::{AIDocumentId, AIDocumentVersion};
@@ -130,13 +131,13 @@ mod optimistic {
 
     #[derive(Debug, Clone)]
     pub(super) enum Task {
-        Root,
+        Root { description: String },
         CLIAgent(CLIAgentSubtask),
     }
 
     impl Task {
         pub(super) fn is_root(&self) -> bool {
-            matches!(self, Task::Root)
+            matches!(self, Task::Root { .. })
         }
 
         pub(super) fn is_cli_subagent(&self) -> bool {
@@ -174,11 +175,158 @@ pub(super) struct TaskMessageContext<'a> {
     pub(super) skill_path_origin: &'a SkillPathOrigin,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedLocalExchangeOutcome {
+    Success,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LocalTaskPersistenceData {
+    version: u8,
+    exchange_outcomes: Vec<PersistedLocalExchangeOutcome>,
+}
+
+fn local_exchange_outcome(exchange: &AIAgentExchange) -> PersistedLocalExchangeOutcome {
+    match &exchange.output_status {
+        AIAgentOutputStatus::Streaming { .. } => PersistedLocalExchangeOutcome::Cancelled,
+        AIAgentOutputStatus::Finished { finished_output } => match finished_output {
+            FinishedAIAgentOutput::Success { .. } => PersistedLocalExchangeOutcome::Success,
+            FinishedAIAgentOutput::Cancelled { .. } => PersistedLocalExchangeOutcome::Cancelled,
+            FinishedAIAgentOutput::Error { .. } => PersistedLocalExchangeOutcome::Failed,
+        },
+    }
+}
+
+fn apply_local_exchange_outcomes(
+    exchanges: &mut [AIAgentExchange],
+    persistence_data: Option<LocalTaskPersistenceData>,
+) {
+    let Some(persistence_data) = persistence_data.filter(|data| data.version == 1) else {
+        return;
+    };
+    for (exchange, outcome) in exchanges.iter_mut().zip(persistence_data.exchange_outcomes) {
+        let output = exchange.output_status.output().cloned();
+        exchange.output_status = match outcome {
+            PersistedLocalExchangeOutcome::Success => AIAgentOutputStatus::Finished {
+                finished_output: FinishedAIAgentOutput::Success {
+                    output: output.unwrap_or_else(|| Shared::new(AIAgentOutput::default())),
+                },
+            },
+            PersistedLocalExchangeOutcome::Cancelled => AIAgentOutputStatus::Finished {
+                finished_output: FinishedAIAgentOutput::Cancelled {
+                    output,
+                    reason: CancellationReason::ManuallyCancelled,
+                },
+            },
+            PersistedLocalExchangeOutcome::Failed => AIAgentOutputStatus::Finished {
+                finished_output: FinishedAIAgentOutput::Error {
+                    output,
+                    error: RenderableAIError::other("The local Agent turn failed", true),
+                },
+            },
+        };
+    }
+}
+
+fn local_exchange_messages(task_id: &TaskId, exchange: &AIAgentExchange) -> Vec<api::Message> {
+    let request_id = exchange.id.to_string();
+    let start_timestamp = Timestamp {
+        seconds: exchange.start_time.timestamp(),
+        nanos: exchange.start_time.timestamp_subsec_nanos() as i32,
+    };
+    let finish_time = exchange.finish_time.unwrap_or(exchange.start_time);
+    let finish_timestamp = Timestamp {
+        seconds: finish_time.timestamp(),
+        nanos: finish_time.timestamp_subsec_nanos() as i32,
+    };
+    let input_context = exchange
+        .working_directory
+        .as_ref()
+        .map(|pwd| api::InputContext {
+            directory: Some(api::input_context::Directory {
+                pwd: pwd.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    let mut messages = exchange
+        .input
+        .iter()
+        .filter_map(AIAgentInput::user_query)
+        .enumerate()
+        .map(|(index, query)| api::Message {
+            id: format!("{}:input:{index}", exchange.id),
+            task_id: task_id.to_string(),
+            message: Some(api::message::Message::UserQuery(api::message::UserQuery {
+                query: query.to_string(),
+                context: input_context.clone(),
+                ..Default::default()
+            })),
+            request_id: request_id.clone(),
+            timestamp: Some(start_timestamp),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+
+    if let Some(output) = exchange.output_status.output() {
+        messages.extend(output.get().messages.iter().map(|message| {
+            let payload = match &message.message {
+                AIAgentOutputMessageType::Reasoning { text, .. } => {
+                    let text = AIAgentOutputMessage {
+                        id: message.id.clone(),
+                        message: AIAgentOutputMessageType::Text(text.clone()),
+                        citations: Vec::new(),
+                    }
+                    .to_string();
+                    api::message::Message::AgentReasoning(api::message::AgentReasoning {
+                        reasoning: text,
+                        finished_duration: None,
+                    })
+                }
+                AIAgentOutputMessageType::Text(_)
+                | AIAgentOutputMessageType::Summarization { .. }
+                | AIAgentOutputMessageType::Subagent(_)
+                | AIAgentOutputMessageType::Action(_)
+                | AIAgentOutputMessageType::TodoOperation(_)
+                | AIAgentOutputMessageType::WebSearch(_)
+                | AIAgentOutputMessageType::WebFetch(_)
+                | AIAgentOutputMessageType::CommentsAddressed { .. }
+                | AIAgentOutputMessageType::DebugOutput { .. }
+                | AIAgentOutputMessageType::ArtifactCreated(_)
+                | AIAgentOutputMessageType::SkillInvoked(_)
+                | AIAgentOutputMessageType::MessagesReceivedFromAgents { .. }
+                | AIAgentOutputMessageType::EventsFromAgents { .. } => {
+                    api::message::Message::AgentOutput(api::message::AgentOutput {
+                        text: message.to_string(),
+                    })
+                }
+            };
+            let exchange_id = exchange.id;
+            let message_id = &*message.id;
+            api::Message {
+                id: format!("{exchange_id}:output:{message_id}"),
+                task_id: task_id.to_string(),
+                message: Some(payload),
+                request_id: request_id.clone(),
+                timestamp: Some(finish_timestamp),
+                ..Default::default()
+            }
+        }));
+    }
+
+    messages
+}
+
 impl Task {
     pub(super) fn new_optimistic_root() -> Self {
         Self {
             id: TaskId::new(Uuid::new_v4().to_string()),
-            data: TaskImpl::Optimistic(optimistic::Task::Root),
+            data: TaskImpl::Optimistic(optimistic::Task::Root {
+                description: String::new(),
+            }),
             exchanges: vec![],
         }
     }
@@ -203,7 +351,7 @@ impl Task {
         skill_path_origin: &SkillPathOrigin,
     ) -> Result<Self, UpgradeOptimisticTaskError> {
         match self.data {
-            TaskImpl::Optimistic(optimistic::Task::Root) => {
+            TaskImpl::Optimistic(optimistic::Task::Root { .. }) => {
                 if parent_task.is_some() {
                     return Err(UpgradeOptimisticTaskError::RootWithUnexpectedParent);
                 }
@@ -265,8 +413,10 @@ impl Task {
         task: api::Task,
         restored_exchanges: impl Iterator<Item = AIAgentExchange>,
     ) -> Self {
+        let persistence_data = serde_json::from_str(&task.server_data).ok();
         let mut restored_exchanges = restored_exchanges.collect_vec();
         restored_exchanges.sort_by_key(|exchange| exchange.start_time);
+        apply_local_exchange_outcomes(&mut restored_exchanges, persistence_data);
 
         Self {
             id: TaskId(task.id.clone()),
@@ -421,7 +571,7 @@ impl Task {
             TaskImpl::Optimistic(optimistic::Task::CLIAgent(subtask)) => {
                 Some(subtask.block_id.clone())
             }
-            TaskImpl::Optimistic(optimistic::Task::Root) => None,
+            TaskImpl::Optimistic(optimistic::Task::Root { .. }) => None,
         }
     }
 
@@ -535,9 +685,11 @@ impl Task {
     }
 
     pub fn description(&self) -> &str {
-        self.source()
-            .map(|source| source.description.as_str())
-            .unwrap_or("")
+        match &self.data {
+            TaskImpl::Server(server) => &server.source.description,
+            TaskImpl::Optimistic(optimistic::Task::Root { description }) => description,
+            TaskImpl::Optimistic(optimistic::Task::CLIAgent(_)) => "",
+        }
     }
 
     pub fn exchanges(&self) -> impl Iterator<Item = &AIAgentExchange> {
@@ -583,8 +735,32 @@ impl Task {
             // produces an orphan row in `agent_tasks` that survives the later
             // server-side upgrade and breaks restore by competing with the
             // real server root for parentless-task selection. See QUALITY-774.
-            TaskImpl::Optimistic(optimistic::Task::Root) => None,
+            TaskImpl::Optimistic(optimistic::Task::Root { .. }) => None,
             TaskImpl::Optimistic(optimistic::Task::CLIAgent(_)) => None,
+        }
+    }
+
+    pub(super) fn source_for_local_persistence(&self) -> api::Task {
+        let source = self.source();
+        let description = self.description().to_string();
+        let messages = self
+            .exchanges
+            .iter()
+            .flat_map(|exchange| local_exchange_messages(&self.id, exchange))
+            .collect();
+        api::Task {
+            id: self.id.to_string(),
+            description,
+            dependencies: source.and_then(|source| source.dependencies.clone()),
+            messages,
+            summary: source
+                .map(|source| source.summary.clone())
+                .unwrap_or_default(),
+            server_data: serde_json::to_string(&LocalTaskPersistenceData {
+                version: 1,
+                exchange_outcomes: self.exchanges.iter().map(local_exchange_outcome).collect(),
+            })
+            .unwrap_or_default(),
         }
     }
 
@@ -627,10 +803,13 @@ impl Task {
     }
 
     pub(super) fn update_description(&mut self, description: String) {
-        let Ok(source) = self.try_get_source_mut() else {
-            return;
-        };
-        source.description = description;
+        match &mut self.data {
+            TaskImpl::Server(server) => server.source.description = description,
+            TaskImpl::Optimistic(optimistic::Task::Root {
+                description: current,
+            }) => *current = description,
+            TaskImpl::Optimistic(optimistic::Task::CLIAgent(_)) => {}
+        }
     }
 
     pub(super) fn update_task_server_data(&mut self, new_server_data: String) {

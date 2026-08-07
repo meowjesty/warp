@@ -72,6 +72,7 @@ pub enum SelectedSettings {
         show_agent_notifications: bool,
     },
     AgentDrivenDevelopment {
+        ai_setup_choice: AiSetupChoice,
         agent_settings: AgentDevelopmentSettings,
         project_settings: ProjectOnboardingSettings,
         ui_customization: Option<UICustomizationSettings>,
@@ -79,14 +80,41 @@ pub enum SelectedSettings {
 }
 
 impl SelectedSettings {
+    pub fn is_warp_agent_setup(&self) -> bool {
+        matches!(
+            self,
+            SelectedSettings::AgentDrivenDevelopment {
+                ai_setup_choice: AiSetupChoice::WarpAgent,
+                ..
+            }
+        )
+    }
+
+    pub fn is_codex_setup(&self) -> bool {
+        matches!(
+            self,
+            SelectedSettings::AgentDrivenDevelopment {
+                ai_setup_choice: AiSetupChoice::Codex,
+                ..
+            }
+        )
+    }
+
+    pub fn is_third_party_setup(&self) -> bool {
+        matches!(
+            self,
+            SelectedSettings::AgentDrivenDevelopment {
+                ai_setup_choice: AiSetupChoice::ThirdParty,
+                ..
+            }
+        )
+    }
+
     pub fn is_ai_enabled(&self) -> bool {
         use warp_core::features::FeatureFlag;
         match self {
-            // Agent-driven development always means "I want AI" (including the
-            // bring-your-own-agents `disable_oz` path). This reflects intent and
-            // is used to decide that an account/login is required; whether AI is
-            // actually enabled is applied later based on whether the user has an
-            // account (see `apply_onboarding_settings`).
+            // Agent-driven development always means "I want AI", whether the
+            // user chose Warp-hosted AI, local Codex, or another CLI agent.
             SelectedSettings::AgentDrivenDevelopment { .. } => true,
             SelectedSettings::Terminal { .. } => {
                 // With old onboarding (no OpenWarpNewSettingsModes), Terminal
@@ -134,6 +162,7 @@ pub(crate) enum OnboardingStep {
 pub enum AiSetupChoice {
     #[default]
     WarpAgent,
+    Codex,
     ThirdParty,
 }
 
@@ -141,6 +170,7 @@ impl std::fmt::Display for AiSetupChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AiSetupChoice::WarpAgent => write!(f, "warp_agent"),
+            AiSetupChoice::Codex => write!(f, "codex"),
             AiSetupChoice::ThirdParty => write!(f, "third_party"),
         }
     }
@@ -283,6 +313,7 @@ impl OnboardingStateModel {
             },
             OnboardingIntention::AgentDrivenDevelopment => {
                 SelectedSettings::AgentDrivenDevelopment {
+                    ai_setup_choice: self.ai_setup_choice,
                     agent_settings: AgentDevelopmentSettings {
                         selected_model_id: self.agent_settings.selected_model_id.clone(),
                         autonomy: if self.workspace_enforces_autonomy {
@@ -328,8 +359,7 @@ impl OnboardingStateModel {
     }
 
     /// Whether the DES-816 V3 onboarding flow (the "Choose your AI setup" fork on the
-    /// AI-first path) is active. True for all users when the new settings-modes flow
-    /// is enabled, since new users always enter a world where Warp-provided AI is not free.
+    /// AI-first path) is active. True when the new settings-modes flow is enabled.
     pub(crate) fn ai_setup_flow_active(&self) -> bool {
         use warp_core::features::FeatureFlag;
         FeatureFlag::OpenWarpNewSettingsModes.is_enabled()
@@ -834,14 +864,19 @@ impl OnboardingStateModel {
         let prev = if account_first {
             match self.step {
                 OnboardingStep::Intro => None,
-                OnboardingStep::Customize => Some(OnboardingStep::Intro),
+                OnboardingStep::AiSetup => Some(OnboardingStep::Intro),
+                OnboardingStep::Customize => match self.ai_setup_choice {
+                    AiSetupChoice::WarpAgent | AiSetupChoice::Codex => {
+                        Some(OnboardingStep::AiSetup)
+                    }
+                    AiSetupChoice::ThirdParty => Some(OnboardingStep::ThirdParty),
+                },
+                OnboardingStep::ThirdParty => Some(OnboardingStep::AiSetup),
                 OnboardingStep::ThemePicker => Some(OnboardingStep::Customize),
                 OnboardingStep::PostAuthOffer => Some(OnboardingStep::ThemePicker),
                 OnboardingStep::Intention
-                | OnboardingStep::AiSetup
                 | OnboardingStep::Agent
                 | OnboardingStep::AiAccess
-                | OnboardingStep::ThirdParty
                 | OnboardingStep::Project => Some(OnboardingStep::Intro),
             }
         } else if theme_picker_last {
@@ -853,6 +888,7 @@ impl OnboardingStateModel {
                     if ai_setup_flow && agent_intention {
                         match self.ai_setup_choice {
                             AiSetupChoice::WarpAgent => Some(OnboardingStep::AiAccess),
+                            AiSetupChoice::Codex => Some(OnboardingStep::AiSetup),
                             AiSetupChoice::ThirdParty => Some(OnboardingStep::ThirdParty),
                         }
                     } else {
@@ -921,15 +957,20 @@ impl OnboardingStateModel {
                 self.send_account_first_action("next", ctx);
             }
             match self.step {
-                OnboardingStep::Intro => self.set_step(OnboardingStep::Customize, ctx),
+                OnboardingStep::Intro => self.set_step(OnboardingStep::AiSetup, ctx),
+                OnboardingStep::AiSetup => match self.ai_setup_choice {
+                    AiSetupChoice::WarpAgent | AiSetupChoice::Codex => {
+                        self.set_step(OnboardingStep::Customize, ctx)
+                    }
+                    AiSetupChoice::ThirdParty => self.set_step(OnboardingStep::ThirdParty, ctx),
+                },
+                OnboardingStep::ThirdParty => self.set_step(OnboardingStep::Customize, ctx),
                 OnboardingStep::Customize => self.set_step(OnboardingStep::ThemePicker, ctx),
                 OnboardingStep::ThemePicker => {}
                 OnboardingStep::PostAuthOffer => {}
                 OnboardingStep::Intention
-                | OnboardingStep::AiSetup
                 | OnboardingStep::Agent
                 | OnboardingStep::AiAccess
-                | OnboardingStep::ThirdParty
                 | OnboardingStep::Project => self.set_step(OnboardingStep::Intro, ctx),
             }
         } else if theme_picker_last {
@@ -948,6 +989,7 @@ impl OnboardingStateModel {
                 },
                 OnboardingStep::AiSetup => match self.ai_setup_choice {
                     AiSetupChoice::WarpAgent => self.set_step(OnboardingStep::Agent, ctx),
+                    AiSetupChoice::Codex => self.set_step(OnboardingStep::Customize, ctx),
                     AiSetupChoice::ThirdParty => self.set_step(OnboardingStep::ThirdParty, ctx),
                 },
                 OnboardingStep::Customize => match self.intention {
@@ -1103,16 +1145,25 @@ impl OnboardingStateModel {
     pub(crate) fn progress(&self) -> (usize, usize) {
         use warp_core::features::FeatureFlag;
         if FeatureFlag::AccountFirstOnboarding.is_enabled() {
+            let step_count = match self.ai_setup_choice {
+                AiSetupChoice::WarpAgent | AiSetupChoice::Codex => 4,
+                AiSetupChoice::ThirdParty => 5,
+            };
             return match self.step {
-                OnboardingStep::Intro
-                | OnboardingStep::Intention
-                | OnboardingStep::AiSetup
-                | OnboardingStep::Agent
-                | OnboardingStep::AiAccess
-                | OnboardingStep::ThirdParty
-                | OnboardingStep::Project => (0, 3),
-                OnboardingStep::Customize => (0, 3),
-                OnboardingStep::ThemePicker => (1, 3),
+                OnboardingStep::Intro | OnboardingStep::Intention => (0, step_count),
+                OnboardingStep::AiSetup => (1, step_count),
+                OnboardingStep::ThirdParty => (2, step_count),
+                OnboardingStep::Customize => {
+                    let index = match self.ai_setup_choice {
+                        AiSetupChoice::WarpAgent | AiSetupChoice::Codex => 2,
+                        AiSetupChoice::ThirdParty => 3,
+                    };
+                    (index, step_count)
+                }
+                OnboardingStep::Agent | OnboardingStep::AiAccess | OnboardingStep::Project => {
+                    (2, step_count)
+                }
+                OnboardingStep::ThemePicker => (step_count - 1, step_count),
                 OnboardingStep::PostAuthOffer => (0, 0),
             };
         }
@@ -1133,16 +1184,17 @@ impl OnboardingStateModel {
             };
         }
 
-        // The Warp Agent path has the extra "Choose how to access AI" step, so it
-        // is one longer than the third-party-agent path.
-        let is_warp_agent_path =
-            !is_terminal && matches!(self.ai_setup_choice, AiSetupChoice::WarpAgent);
+        // Warp-hosted AI includes model and access setup, third-party agents
+        // include CLI customization, and local Codex proceeds directly to UI
+        // customization.
         let step_count = if is_terminal {
             3
-        } else if is_warp_agent_path {
-            6
         } else {
-            5
+            match self.ai_setup_choice {
+                AiSetupChoice::WarpAgent => 6,
+                AiSetupChoice::Codex => 4,
+                AiSetupChoice::ThirdParty => 5,
+            }
         };
         let step_index = match self.step {
             OnboardingStep::Intro | OnboardingStep::Intention => 0,
@@ -1152,10 +1204,12 @@ impl OnboardingStateModel {
             OnboardingStep::Customize => {
                 if is_terminal {
                     1
-                } else if is_warp_agent_path {
-                    4
                 } else {
-                    3
+                    match self.ai_setup_choice {
+                        AiSetupChoice::WarpAgent => 4,
+                        AiSetupChoice::Codex => 2,
+                        AiSetupChoice::ThirdParty => 3,
+                    }
                 }
             }
             OnboardingStep::ThirdParty => 2,

@@ -3,9 +3,9 @@ use warp::appearance::Appearance;
 use warp::editor::CodeEditorModel;
 use warp::settings::{AISettings, TuiTheme, TuiThemeSettings};
 use warp::tui_export::{
-    AcceptSlashCommandOrSavedPrompt, DetectedCommand, DetectedSkillCommand,
-    ParsedSlashCommandInput, SlashCommandId, SlashCommandMixer,
-    register_tui_session_view_test_singletons, slash_commands,
+    AIConversationId, AcceptSlashCommandOrSavedPrompt, DetectedCommand, DetectedDynamicCommand,
+    DetectedSkillCommand, DynamicSlashCommand, ParsedSlashCommandInput, SlashCommandId,
+    SlashCommandMixer, register_tui_session_view_test_singletons, slash_commands,
 };
 use warp_core::settings::Setting as _;
 use warp_search_core::inline_menu::InlineMenuSelection;
@@ -24,6 +24,18 @@ use super::{
 use crate::inline_menu::{TuiInlineMenu, keep_selected_visible};
 use crate::input_suggestions_mode::{TuiInputSuggestionsMode, TuiInputSuggestionsModeModel};
 use crate::test_fixtures::add_test_conversation_selection;
+
+fn parsed_dynamic_command(argument: Option<&str>) -> ParsedSlashCommandInput {
+    ParsedSlashCommandInput::DynamicCommand(DetectedDynamicCommand {
+        command: DynamicSlashCommand {
+            conversation_id: AIConversationId::new(),
+            name: "$skill-name".to_owned(),
+            description: "Run an adapter skill".to_owned(),
+            input_hint: Some("<owned adapter hint>".to_owned()),
+        },
+        argument: argument.map(str::to_owned),
+    })
+}
 
 fn parsed_skill(argument: Option<&str>) -> ParsedSlashCommandInput {
     ParsedSlashCommandInput::SkillCommand(DetectedSkillCommand {
@@ -421,6 +433,54 @@ fn static_command_argument_entry_closes_menu() {
             true,
             2,
         ),
+        None
+    );
+}
+
+#[test]
+fn dynamic_command_uses_owned_hint_without_static_conversion() {
+    let parsed = parsed_dynamic_command(Some(""));
+    let ParsedSlashCommandInput::DynamicCommand(detected) = &parsed else {
+        unreachable!("test fixture must be dynamic");
+    };
+    let action = AcceptSlashCommandOrSavedPrompt::DynamicCommand(detected.command.clone());
+
+    assert_eq!(
+        detected.command.input_hint.as_deref(),
+        Some("<owned adapter hint>")
+    );
+    assert_eq!(
+        argument_hint_text_for_parsed_input(&parsed, "/$skill-name "),
+        None
+    );
+    assert!(matches!(
+        action,
+        AcceptSlashCommandOrSavedPrompt::DynamicCommand(DynamicSlashCommand {
+            input_hint: Some(ref hint),
+            ..
+        }) if hint == "<owned adapter hint>"
+    ));
+}
+
+#[test]
+fn exact_dynamic_command_stays_open_when_multiple_results_were_visible() {
+    assert_eq!(
+        menu_query_for_parsed_input(&parsed_dynamic_command(None), true, 2).as_deref(),
+        Some("$skill-name")
+    );
+    assert_eq!(
+        highlighted_prefix_len_for_parsed_input(
+            &parsed_dynamic_command(Some("prompt")),
+            "/$skill-name prompt"
+        ),
+        Some("/$skill-name".chars().count())
+    );
+}
+
+#[test]
+fn dynamic_command_argument_entry_closes_menu() {
+    assert_eq!(
+        menu_query_for_parsed_input(&parsed_dynamic_command(Some("")), true, 2),
         None
     );
 }

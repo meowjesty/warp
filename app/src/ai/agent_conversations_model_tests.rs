@@ -12,6 +12,7 @@ use warpui::{App, EntityId, ModelHandle, SingletonEntity};
 
 use super::entry::{
     AgentConversationEntryId, AgentConversationNavigationSubject, AgentConversationProvenance,
+    entry_for_conversation,
 };
 use super::query::{DEFAULT_RESULT_COUNT, MAX_SEARCH_RESULTS};
 use super::{
@@ -32,6 +33,7 @@ use crate::ai::ambient_agents::{
     AgentConfigSnapshot, AmbientAgentTask, AmbientAgentTaskId, AmbientAgentTaskState,
 };
 use crate::ai::artifacts::Artifact;
+use crate::ai::backend::{AcpAgentId, PersistedAgentBackendIdentity};
 use crate::ai::blocklist::history_model::{
     BlocklistAIHistoryEvent, BlocklistAIHistoryModel, ConversationStatusUpdate,
 };
@@ -225,6 +227,7 @@ fn test_title_update_refreshes_shadowing_task_title() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: Some(server_token.to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -332,6 +335,7 @@ fn test_display_status_uses_matching_conversation_for_in_progress_task() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -389,6 +393,7 @@ fn test_display_status_uses_active_execution_over_previous_conversation_status()
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -453,6 +458,7 @@ fn test_display_status_updates_when_blocked_conversation_resumes() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -533,6 +539,7 @@ fn test_display_status_terminal_task_state_overrides_matching_conversation() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -588,6 +595,7 @@ fn test_status_filter_uses_display_status_for_task_backed_conversations() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -887,6 +895,52 @@ fn add_entry_projection_test_models(app: &mut App) {
     app.add_singleton_model(|_| WorkspaceRegistry::new());
 }
 
+#[test]
+fn loaded_acp_conversation_entry_disables_local_fork() {
+    App::test((), |mut app| async move {
+        add_entry_projection_test_models(&mut app);
+        let local_id = AIConversationId::new();
+        let hosted_id = AIConversationId::new();
+        let local = create_restored_conversation(
+            local_id,
+            "local-root",
+            AgentConversationData {
+                backend_identity: PersistedAgentBackendIdentity::Acp {
+                    agent_id: AcpAgentId::new("codex"),
+                    session_id: Some("opaque-session".to_string()),
+                },
+                ..Default::default()
+            },
+        );
+        let hosted = create_restored_conversation(
+            hosted_id,
+            "hosted-root",
+            AgentConversationData::default(),
+        );
+        let history = BlocklistAIHistoryModel::handle(&app);
+        history.update(&mut app, |model, ctx| {
+            model.restore_conversations(EntityId::new(), vec![local, hosted], ctx);
+        });
+
+        app.update(|ctx| {
+            let history = BlocklistAIHistoryModel::as_ref(ctx);
+            let local_entry = entry_for_conversation(
+                &create_test_conversation_metadata(local_id, "Local"),
+                history,
+                ctx,
+            );
+            let hosted_entry = entry_for_conversation(
+                &create_test_conversation_metadata(hosted_id, "Hosted"),
+                history,
+                ctx,
+            );
+
+            assert!(!local_entry.capabilities.can_fork_locally);
+            assert!(hosted_entry.capabilities.can_fork_locally);
+        });
+    });
+}
+
 fn mock_server_metadata() -> ServerMetadata {
     ServerMetadata {
         uid: ServerId::default(),
@@ -1043,6 +1097,7 @@ fn test_get_entries_excludes_conversation_shadowed_by_child_task() {
             "shadowed-root",
             AgentConversationData {
                 server_conversation_token: Some("child-token".to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -1193,6 +1248,7 @@ fn test_get_entries_merges_task_and_local_conversation_by_run_id() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -1248,6 +1304,7 @@ fn test_get_entries_merges_task_and_local_conversation_by_server_token() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: Some(server_token.to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -1458,6 +1515,7 @@ fn test_resolve_open_action_returns_none_for_active_unattachable_session() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -1744,6 +1802,7 @@ fn test_server_token_assignment_updates_copy_link_resolution() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -1906,6 +1965,7 @@ fn test_resolve_copy_link_uses_attached_synced_conversation_for_task_without_tok
             "root-task",
             AgentConversationData {
                 server_conversation_token: Some(token.to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -2235,6 +2295,7 @@ fn test_get_entries_prefers_task_when_task_id_matches_conversation_run_id() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: None,
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,
@@ -2296,6 +2357,7 @@ fn test_get_entries_prefers_task_when_server_token_matches() {
             "root-task",
             AgentConversationData {
                 server_conversation_token: Some(server_token.to_string()),
+                backend_identity: Default::default(),
                 conversation_usage_metadata: None,
                 reverted_action_ids: None,
                 forked_from_server_conversation_token: None,

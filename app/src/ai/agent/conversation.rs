@@ -67,7 +67,7 @@ use crate::notebooks::NotebookId;
 use crate::persistence::ModelEvent;
 use crate::persistence::model::{
     AgentConversationData, ContextWindowSegment, ConversationUsageMetadata, ModelTokenUsage,
-    PersistedAutoexecuteMode, ToolUsageMetadata,
+    PersistedAgentBackendIdentity, PersistedAutoexecuteMode, ToolUsageMetadata,
 };
 use crate::server::ids::ServerId;
 use crate::terminal::general_settings::GeneralSettings;
@@ -260,6 +260,10 @@ pub struct AIConversation {
     /// credits spent, token usage, and tool usage.
     conversation_usage_metadata: ConversationUsageMetadata,
 
+    /// The backend selected when this conversation was created. This identity is
+    /// immutable except for the ACP session ID learned after startup.
+    backend_identity: PersistedAgentBackendIdentity,
+
     /// The server-generated unique "token" for this conversation.
     ///
     /// This must be roundtripped to the server when sending follow-ups within a given conversation.
@@ -378,6 +382,18 @@ pub(crate) fn artifact_from_fork_proto(
 
 impl AIConversation {
     pub fn new(is_viewing_shared_session: bool, is_cli_agent_transcript: bool) -> Self {
+        Self::new_with_backend(
+            is_viewing_shared_session,
+            is_cli_agent_transcript,
+            PersistedAgentBackendIdentity::WarpHosted,
+        )
+    }
+
+    pub fn new_with_backend(
+        is_viewing_shared_session: bool,
+        is_cli_agent_transcript: bool,
+        backend_identity: PersistedAgentBackendIdentity,
+    ) -> Self {
         let root_task = Task::new_optimistic_root();
         Self {
             id: AIConversationId::new(),
@@ -391,6 +407,7 @@ impl AIConversation {
             status_error: None,
             has_opened_code_review: false,
             conversation_usage_metadata: ConversationUsageMetadata::default(),
+            backend_identity,
             server_conversation_token: None,
             task_id: None,
             forked_from_server_conversation_token: None,
@@ -549,9 +566,13 @@ impl AIConversation {
             autoexecute_override,
             last_event_sequence,
             pinned,
+            backend_identity,
         ) = if let Some(data) = conversation_data {
-            let server_conversation_token = data
-                .server_conversation_token
+            let backend_identity = data.backend_identity;
+            let server_conversation_token = backend_identity
+                .is_warp_hosted()
+                .then_some(data.server_conversation_token)
+                .flatten()
                 .map(ServerConversationToken::new);
             let conversation_usage_metadata = data.conversation_usage_metadata.unwrap_or_default();
             let reverted_action_ids: HashSet<AIAgentActionId> = data
@@ -560,8 +581,10 @@ impl AIConversation {
                 .into_iter()
                 .map_into()
                 .collect();
-            let forked_from_server_conversation_token = data
-                .forked_from_server_conversation_token
+            let forked_from_server_conversation_token = backend_identity
+                .is_warp_hosted()
+                .then_some(data.forked_from_server_conversation_token)
+                .flatten()
                 .map(ServerConversationToken::new);
             let artifacts: Vec<Artifact> = data
                 .artifacts_json
@@ -600,6 +623,7 @@ impl AIConversation {
                 autoexecute_override,
                 data.last_event_sequence,
                 data.pinned,
+                backend_identity,
             )
         } else {
             (
@@ -617,6 +641,7 @@ impl AIConversation {
                 AIConversationAutoexecuteMode::default(),
                 None,
                 false,
+                PersistedAgentBackendIdentity::WarpHosted,
             )
         };
 
@@ -632,6 +657,7 @@ impl AIConversation {
             code_review: None,
             has_opened_code_review: false,
             conversation_usage_metadata,
+            backend_identity,
             server_conversation_token,
             task_id: run_id.as_deref().and_then(|id| id.parse().ok()),
             forked_from_server_conversation_token,
@@ -661,6 +687,20 @@ impl AIConversation {
 
     pub fn id(&self) -> AIConversationId {
         self.id
+    }
+
+    pub fn backend_identity(&self) -> &PersistedAgentBackendIdentity {
+        &self.backend_identity
+    }
+
+    pub fn set_acp_session_id(
+        &mut self,
+        session_id: String,
+        ctx: &mut ModelContext<BlocklistAIHistoryModel>,
+    ) {
+        if self.backend_identity.set_acp_session_id(session_id) {
+            self.write_updated_conversation_state(ctx);
+        }
     }
 
     /// Assigns fresh exchange IDs to all exchanges in this conversation.
@@ -1061,7 +1101,9 @@ impl AIConversation {
     ///
     /// This should only be called by session sharing viewer logic when linking forked conversations.
     pub(crate) fn set_server_conversation_token(&mut self, token: String) {
-        self.server_conversation_token = Some(ServerConversationToken::new(token));
+        if self.backend_identity.is_warp_hosted() {
+            self.server_conversation_token = Some(ServerConversationToken::new(token));
+        }
     }
 
     pub fn forked_from_server_conversation_token(&self) -> Option<&ServerConversationToken> {
@@ -1085,7 +1127,9 @@ impl AIConversation {
     }
 
     pub fn set_server_metadata(&mut self, metadata: ServerAIConversationMetadata) {
-        self.server_metadata = Some(metadata);
+        if self.backend_identity.is_warp_hosted() {
+            self.server_metadata = Some(metadata);
+        }
     }
 
     pub fn parent_agent_id(&self) -> Option<&str> {
@@ -2103,6 +2147,103 @@ impl AIConversation {
         Err(UpdateConversationError::ExchangeNotFound)
     }
 
+    pub fn initialize_local_output_for_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        terminal_surface_id: EntityId,
+        ctx: &mut ModelContext<BlocklistAIHistoryModel>,
+    ) -> Result<(), UpdateConversationError> {
+        let Some(new_exchanges) = self.added_exchanges_by_response.get(stream_id).cloned() else {
+            return Err(UpdateConversationError::NoPendingRequest);
+        };
+
+        for new_exchange_info in new_exchanges.iter() {
+            self.get_exchange_to_update(new_exchange_info.exchange_id)?
+                .init_local_output()?;
+            ctx.emit(BlocklistAIHistoryEvent::UpdatedStreamingExchange {
+                exchange_id: new_exchange_info.exchange_id,
+                terminal_surface_id,
+                conversation_id: self.id,
+                is_hidden: self
+                    .hidden_exchanges
+                    .contains(&new_exchange_info.exchange_id),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn upsert_output_message_for_response_stream(
+        &mut self,
+        stream_id: &ResponseStreamId,
+        message: AIAgentOutputMessage,
+        terminal_surface_id: EntityId,
+        ctx: &mut ModelContext<BlocklistAIHistoryModel>,
+    ) -> Result<(), UpdateConversationError> {
+        let exchange_id = self
+            .added_exchanges_by_response
+            .get(stream_id)
+            .ok_or(UpdateConversationError::NoPendingRequest)?
+            .last()
+            .exchange_id;
+        let exchange = self.get_exchange_to_update(exchange_id)?;
+        exchange.init_local_output()?;
+        let output = exchange
+            .output_status
+            .output()
+            .ok_or(UpdateConversationError::OutputAlreadyFinished)?;
+        let mut output = output.get_mut();
+        if let Some(existing) = output
+            .messages
+            .iter_mut()
+            .find(|existing| existing.id == message.id)
+        {
+            *existing = message;
+        } else {
+            output.messages.push(message);
+        }
+        drop(output);
+
+        ctx.emit(BlocklistAIHistoryEvent::UpdatedStreamingExchange {
+            exchange_id,
+            terminal_surface_id,
+            conversation_id: self.id,
+            is_hidden: self.is_exchange_hidden(exchange_id),
+        });
+        Ok(())
+    }
+
+    pub fn update_local_backend_usage(
+        &mut self,
+        used_tokens: u64,
+        context_window_tokens: u64,
+        cost_in_cents: Option<f32>,
+    ) {
+        const LOCAL_ACP_MODEL_LABEL: &str = "Local ACP";
+
+        self.conversation_usage_metadata.context_window_usage = if context_window_tokens == 0 {
+            0.0
+        } else {
+            (used_tokens as f64 / context_window_tokens as f64).clamp(0.0, 1.0) as f32
+        };
+
+        // Stable ACP reports current context occupancy, not per-turn input or
+        // output token counts. Preserve an optional provider-reported cost but
+        // do not fabricate token accounting from `used_tokens`.
+        if let Some(cost_in_cents) = cost_in_cents {
+            self.total_token_usage_by_model.insert(
+                LOCAL_ACP_MODEL_LABEL.to_string(),
+                TokenUsage {
+                    model_id: LOCAL_ACP_MODEL_LABEL.to_string(),
+                    total_input: 0,
+                    output: 0,
+                    input_cache_read: 0,
+                    input_cache_write: 0,
+                    cost_in_cents,
+                },
+            );
+        }
+    }
+
     pub fn initialize_output_for_response_stream(
         &mut self,
         stream_id: &ResponseStreamId,
@@ -2128,10 +2269,12 @@ impl AIConversation {
             });
         }
 
-        self.server_conversation_token =
-            Some(ServerConversationToken::new(init_event.conversation_id));
-        let run_id = Some(init_event.run_id).filter(|s| !s.is_empty());
-        self.task_id = run_id.as_deref().and_then(|id| id.parse().ok());
+        if self.backend_identity.is_warp_hosted() {
+            self.server_conversation_token =
+                Some(ServerConversationToken::new(init_event.conversation_id));
+            let run_id = Some(init_event.run_id).filter(|s| !s.is_empty());
+            self.task_id = run_id.as_deref().and_then(|id| id.parse().ok());
+        }
         Ok(())
     }
 
@@ -3531,13 +3674,20 @@ impl AIConversation {
             conversation_id: self.id.to_string(),
             updated_tasks: self
                 .all_tasks()
-                .filter_map(|task| task.source_for_persistence())
+                .filter_map(|task| {
+                    if self.backend_identity.is_warp_hosted() {
+                        task.source_for_persistence()
+                    } else {
+                        Some(task.source_for_local_persistence())
+                    }
+                })
                 .collect(),
             conversation_data: AgentConversationData {
                 server_conversation_token: self
                     .server_conversation_token
                     .clone()
                     .map(|token| token.into()),
+                backend_identity: self.backend_identity.clone(),
                 conversation_usage_metadata: Some(self.conversation_usage_metadata.clone()),
                 reverted_action_ids,
                 forked_from_server_conversation_token: self
@@ -3563,8 +3713,8 @@ impl AIConversation {
         };
         ctx.spawn(
             async move {
-                if let Err(e) = sqlite_sender.send(event) {
-                    log::warn!("Failed to send updated AI tasks to sqlite writer thread: {e:?}");
+                if sqlite_sender.send(event).is_err() {
+                    log::warn!("Failed to send updated AI tasks to the SQLite writer thread");
                 }
             },
             |_, _, _| {},
@@ -4515,17 +4665,30 @@ impl AIAgentExchange {
         &mut self,
         server_output_id: ServerOutputId,
     ) -> Result<(), UpdateTaskError> {
+        self.init_output_with_server_id(Some(server_output_id))
+    }
+
+    fn init_local_output(&mut self) -> Result<(), UpdateTaskError> {
+        self.init_output_with_server_id(None)
+    }
+
+    fn init_output_with_server_id(
+        &mut self,
+        server_output_id: Option<ServerOutputId>,
+    ) -> Result<(), UpdateTaskError> {
         match &mut self.output_status {
             AIAgentOutputStatus::Streaming { output } => {
                 if let Some(shared_output) = output {
-                    // We expect to initialize output that has already been initialized if we retry
-                    // after receiving a StreamInit event but before receiving any ClientActions.
-                    shared_output.get_mut().server_output_id = Some(server_output_id);
+                    if server_output_id.is_some() {
+                        // We expect hosted output to be reinitialized if a retry receives another
+                        // StreamInit before any client actions arrive.
+                        shared_output.get_mut().server_output_id = server_output_id;
+                    }
                 } else {
                     *output = Some(Shared::new(AIAgentOutput {
                         messages: vec![],
                         citations: vec![],
-                        server_output_id: Some(server_output_id),
+                        server_output_id,
                         api_metadata_bytes: None,
                         suggestions: None,
                         telemetry_events: vec![],

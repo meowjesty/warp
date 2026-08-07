@@ -10,6 +10,8 @@ use warpui::r#async::Timer;
 use warpui::{Entity, ModelContext, ModelHandle, RequestState, SingletonEntity};
 
 use super::update_manager::UpdateManager;
+use crate::auth::AuthStateProvider;
+use crate::auth::auth_manager::{AuthManager, AuthManagerEvent};
 use crate::cloud_object::model::persistence::{CloudModel, CloudModelEvent};
 use crate::network::{NetworkStatus, NetworkStatusEvent, NetworkStatusKind};
 use crate::server::retry_strategies::LISTENER_RETRY_STRATEGY;
@@ -112,6 +114,16 @@ impl Listener {
             Self::handle_user_workspaces_event,
         );
         ctx.subscribe_to_model(&CloudModel::handle(ctx), Self::handle_cloud_model_event);
+        if ctx.has_singleton_model::<AuthManager>() {
+            ctx.subscribe_to_model(&AuthManager::handle(ctx), |listener, _, event, ctx| {
+                if matches!(event, AuthManagerEvent::AuthComplete)
+                    && (listener.is_part_of_some_team(ctx)
+                        || listener.has_non_welcome_cloud_objects(ctx))
+                {
+                    listener.start_listener(ctx);
+                }
+            });
+        }
 
         // We need to do a one-time check of cloud objects when starting
         // because the Cloud Model was initialized before this model and we could have populated
@@ -233,10 +245,25 @@ impl Listener {
     }
 
     fn start_listener(&mut self, ctx: &mut ModelContext<Self>) {
+        if !ctx.has_singleton_model::<AuthStateProvider>()
+            || !AuthStateProvider::as_ref(ctx).get().is_logged_in()
+        {
+            return;
+        }
+
         if !self.should_subscribe_to_updates {
             self.should_subscribe_to_updates = true;
             self.get_warp_drive_updates(ctx);
         }
+    }
+
+    pub(crate) fn handle_logout(&mut self) {
+        self.should_subscribe_to_updates = false;
+        if let Some(abort_handle) = self.current_subscription_abort_handle.take() {
+            abort_handle.abort();
+        }
+        self.cancel_pending_refresh();
+        self.last_disconnected_at = None;
     }
 
     /// Cancels any pending delayed refresh that was scheduled after a reconnection.
@@ -301,6 +328,12 @@ impl Listener {
     }
 
     fn get_warp_drive_updates(&mut self, ctx: &mut ModelContext<Self>) {
+        if !ctx.has_singleton_model::<AuthStateProvider>()
+            || !AuthStateProvider::as_ref(ctx).get().is_logged_in()
+        {
+            return;
+        }
+
         let object_client = self.cloud_objects_client.clone();
         let (message_sender, message_receiver) = async_channel::unbounded();
         let subscription_ready_tx = self.subscription_ready_tx.clone();

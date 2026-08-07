@@ -52,6 +52,7 @@ pub(crate) use self::environment_selector::{
     EnvironmentSelector, EnvironmentSelectorEvent, EnvironmentSelectorTarget,
 };
 use crate::ai::AIRequestUsageModel;
+use crate::ai::backend::{AgentBackend, AgentBackendSelectionModel, PersistedAgentBackendIdentity};
 use crate::ai::blocklist::BlocklistAIInputModel;
 use crate::ai::blocklist::agent_view::is_in_cloud_context;
 use crate::ai::blocklist::history_model::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
@@ -79,6 +80,9 @@ use crate::settings::{
 use crate::settings_view::SettingsSection;
 #[cfg(not(target_family = "wasm"))]
 use crate::terminal::ShellLaunchData;
+#[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+use crate::terminal::acp_config_selector::{AcpConfigSelector, AcpConfigSelectorEvent};
+use crate::terminal::agent_backend_selector::{AgentBackendSelector, AgentBackendSelectorEvent};
 #[cfg(not(target_family = "wasm"))]
 use crate::terminal::cli_agent_sessions::plugin_manager::{
     CliAgentPluginManager, PluginInstallError, PluginModalKind, compare_versions,
@@ -174,6 +178,18 @@ fn is_conversation_transcript_context(
             })
 }
 
+fn effective_agent_backend(terminal_view_id: EntityId, app: &AppContext) -> AgentBackend {
+    BlocklistAIHistoryModel::as_ref(app)
+        .active_conversation(terminal_view_id)
+        .map(|conversation| match conversation.backend_identity() {
+            PersistedAgentBackendIdentity::WarpHosted => AgentBackend::WarpHosted,
+            PersistedAgentBackendIdentity::Acp { agent_id, .. } => {
+                AgentBackend::Acp(agent_id.clone())
+            }
+        })
+        .unwrap_or_else(|| AgentBackendSelectionModel::selected_or_default(app))
+}
+
 /// Footer control bar at the bottom of the agent input.
 ///
 /// Renders in two modes:
@@ -197,6 +213,9 @@ pub struct AgentInputFooter {
     /// [`AIQueryRouting`].
     live_session_indicator: ViewHandle<ActionButton>,
     new_cloud_vm_indicator: ViewHandle<ActionButton>,
+    backend_selector: ViewHandle<AgentBackendSelector>,
+    #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+    acp_config_selector: ViewHandle<AcpConfigSelector>,
     model_selector: ViewHandle<ProfileModelSelector>,
     environment_selector: Option<ViewHandle<EnvironmentSelector>>,
     handoff_environment_selector: ViewHandle<EnvironmentSelector>,
@@ -696,6 +715,32 @@ impl AgentInputFooter {
                 .with_tooltip_alignment(TooltipAlignment::Left)
         });
 
+        let backend_selector = ctx.add_typed_action_view(|ctx| {
+            AgentBackendSelector::new(terminal_view_id, menu_positioning_provider.clone(), ctx)
+        });
+        ctx.subscribe_to_view(&backend_selector, |_, _, event, ctx| match event {
+            AgentBackendSelectorEvent::MenuVisibilityChanged { open } => {
+                ctx.emit(AgentInputFooterEvent::ToggledChipMenu { open: *open });
+                if !*open {
+                    ctx.emit(AgentInputFooterEvent::ModelSelectorClosed);
+                }
+            }
+        });
+
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        let acp_config_selector = ctx.add_typed_action_view(|ctx| {
+            AcpConfigSelector::new(terminal_view_id, menu_positioning_provider.clone(), ctx)
+        });
+        #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+        ctx.subscribe_to_view(&acp_config_selector, |_, _, event, ctx| match event {
+            AcpConfigSelectorEvent::MenuVisibilityChanged { open } => {
+                ctx.emit(AgentInputFooterEvent::ToggledChipMenu { open: *open });
+                if !*open {
+                    ctx.emit(AgentInputFooterEvent::ModelSelectorClosed);
+                }
+            }
+        });
+
         let profile_model_selector_full = ctx.add_typed_action_view(|ctx| {
             // Built without the ambient model; the footer's ambient setter attaches it (for both
             // construction and the lazy viewer path) via `ProfileModelSelector::set_ambient_agent_view_model`.
@@ -906,6 +951,9 @@ impl AgentInputFooter {
             context_window_button,
             live_session_indicator,
             new_cloud_vm_indicator,
+            backend_selector,
+            #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+            acp_config_selector,
             model_selector: profile_model_selector_full,
             environment_selector,
             handoff_environment_selector,
@@ -2156,8 +2204,12 @@ impl AgentInputFooter {
                     .map(|chip| ChildView::new(chip).finish())
             }
             AgentToolbarItemKind::ModelSelector => {
-                let show = FeatureFlag::ProfilesDesignRevamp.is_enabled()
-                    || *SessionSettings::as_ref(app).show_model_selectors_in_prompt;
+                let show = (FeatureFlag::ProfilesDesignRevamp.is_enabled()
+                    || *SessionSettings::as_ref(app).show_model_selectors_in_prompt)
+                    && matches!(
+                        effective_agent_backend(self.terminal_view_id, app),
+                        AgentBackend::WarpHosted
+                    );
                 show.then(|| ChildView::new(&self.model_selector).finish())
             }
             AgentToolbarItemKind::NLDToggle => Some(ChildView::new(&self.nld_button).finish()),
@@ -2213,7 +2265,12 @@ impl AgentInputFooter {
                 })
             }
             AgentToolbarItemKind::ShareSession => {
-                if is_conversation_transcript_context {
+                if is_conversation_transcript_context
+                    || !matches!(
+                        effective_agent_backend(self.terminal_view_id, app),
+                        AgentBackend::WarpHosted
+                    )
+                {
                     return None;
                 }
                 let enabled = FeatureFlag::CreatingSharedSessions.is_enabled()
@@ -2233,7 +2290,13 @@ impl AgentInputFooter {
                 .is_enabled()
                 .then(|| ChildView::new(&self.fast_forward_button).finish()),
             AgentToolbarItemKind::HandoffToCloud => {
-                if !AISettings::as_ref(app).is_cloud_handoff_enabled(app) || is_cloud_context {
+                if !AISettings::as_ref(app).is_cloud_handoff_enabled(app)
+                    || is_cloud_context
+                    || !matches!(
+                        effective_agent_backend(self.terminal_view_id, app),
+                        AgentBackend::WarpHosted
+                    )
+                {
                     return None;
                 }
 
@@ -2326,6 +2389,17 @@ impl View for AgentInputFooter {
         let is_cloud_context = super::is_in_cloud_context(&terminal_model);
         let is_conversation_transcript_context =
             is_conversation_transcript_context(self.terminal_view_id, &terminal_model, app);
+
+        if !is_ambient_agent
+            && !self.handoff_compose_state.as_ref(app).is_active()
+            && !is_conversation_transcript_context
+        {
+            left_buttons.add_child(ChildView::new(&self.backend_selector).finish());
+            #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
+            if self.acp_config_selector.as_ref(app).should_render(app) {
+                left_buttons.add_child(ChildView::new(&self.acp_config_selector).finish());
+            }
+        }
 
         // Indicate whether the next follow-up continues on the live remote VM or starts a new one.
         // The new-cloud-VM chip uses a yellow icon; the live-session chip uses the default color.

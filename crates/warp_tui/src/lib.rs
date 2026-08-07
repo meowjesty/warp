@@ -2,9 +2,9 @@
 //!
 //! This crate contains:
 //! - [`input`] — the editor-backed TUI input view (`TuiEditorModel` + `TuiInputView`).
-//! - [`root_view`] — [`RootTuiView`], the login-gated transcript root view.
-//! - [`session`] — [`run`], the binary entry point that boots the headless app
-//!   and starts the transcript-capable TUI draw + input driver.
+//! - [`root_view`] — [`RootTuiView`], the local-first transcript root view.
+//! - [`session`] — [`run`], the binary entry point that boots the headless app,
+//!   creates a local terminal, and starts the TUI draw + input driver.
 //! - Binary entry points under `src/bin/`.
 
 mod agent_block;
@@ -14,6 +14,7 @@ mod alt_screen_view;
 mod api_keys_menu;
 mod attachment_bar;
 mod autoupdate;
+mod backend_menu;
 mod cli_agent_osc_event_publisher;
 mod clipboard;
 mod cloud_run;
@@ -22,6 +23,8 @@ pub mod input;
 pub mod root_view;
 pub mod session;
 mod telemetry;
+mod tui_acp_launch_confirmation;
+mod tui_acp_permission_view;
 mod tui_ask_question_view;
 mod tui_builder;
 mod ui;

@@ -183,7 +183,8 @@ impl GuiSlashCommandDataSource {
                 })
                 .map(|(id, command)| (id, command.clone())),
         );
-        if self.replace_active_commands(commands) {
+        let dynamic_commands = self.dynamic_commands_for_active_conversation(ctx);
+        if self.replace_active_commands(commands, dynamic_commands) {
             ctx.emit(UpdatedActiveCommands);
         }
     }
@@ -234,6 +235,18 @@ impl GuiSlashCommandDataSource {
         {
             return false;
         }
+        #[cfg(not(target_family = "wasm"))]
+        if [
+            commands::FORK.name,
+            commands::FORK_AND_COMPACT.name,
+            commands::FORK_FROM.name,
+            commands::REWIND.name,
+        ]
+        .contains(&command.name)
+            && !self.active_conversation_uses_hosted_backend(ctx)
+        {
+            return false;
+        }
         // /continue-locally only applies to cloud Oz conversations. Non-Oz cloud runs
         // (Claude, Gemini) are filtered out so the slash menu doesn't surface a no-op command.
         #[cfg(not(target_family = "wasm"))]
@@ -264,6 +277,14 @@ impl GuiSlashCommandDataSource {
                 BlocklistAIHistoryModel::as_ref(ctx)
                     .active_conversation(self.terminal_view_id())
                     .map(|conversation| conversation.id())
+            })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn active_conversation_uses_hosted_backend(&self, ctx: &AppContext) -> bool {
+        self.active_conversation_id(ctx)
+            .is_none_or(|conversation_id| {
+                BlocklistAIHistoryModel::as_ref(ctx).can_conversation_be_forked(&conversation_id)
             })
     }
 

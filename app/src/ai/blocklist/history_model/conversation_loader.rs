@@ -205,6 +205,9 @@ where
 
 impl AIConversationMetadata {
     fn merge(&mut self, other: AIConversationMetadata) -> &mut Self {
+        if other.has_local_data {
+            self.backend_identity = other.backend_identity.clone();
+        }
         self.has_local_data |= other.has_local_data;
         if self.initial_query.is_empty() {
             self.initial_query = other.initial_query;
@@ -538,7 +541,12 @@ impl BlocklistAIHistoryModel {
                         self.agent_id_to_conversation_id
                             .insert(agent_id.to_owned(), conversation_id);
                     }
-                    if let Some(token) = data.server_conversation_token.as_ref() {
+                    if let Some(token) = data
+                        .backend_identity
+                        .is_warp_hosted()
+                        .then_some(data.server_conversation_token.as_ref())
+                        .flatten()
+                    {
                         self.server_token_to_conversation_id
                             .insert(ServerConversationToken::new(token.clone()), conversation_id);
                     }
@@ -641,6 +649,7 @@ impl BlocklistAIHistoryModel {
                     .unwrap_or_default();
                 let server_conversation_token = conversation_data
                     .as_ref()
+                    .filter(|data| data.backend_identity.is_warp_hosted())
                     .and_then(|data| data.server_conversation_token.as_ref())
                     .map(|token| ServerConversationToken::new(token.clone()));
 
@@ -656,6 +665,10 @@ impl BlocklistAIHistoryModel {
                         // If we have a server token, the conversation was synced to cloud
                         has_cloud_data: server_conversation_token.is_some(),
                         server_conversation_token,
+                        backend_identity: conversation_data
+                            .as_ref()
+                            .map(|data| data.backend_identity.clone())
+                            .unwrap_or_default(),
                         has_local_data: true,
                         artifacts,
                         // Only populated when loading from server, not from local DB

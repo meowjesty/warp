@@ -14,7 +14,7 @@ use warp::appearance::Appearance;
 use warp::editor::CodeEditorModel;
 use warp::settings::AISettingsChangedEvent;
 use warp::tui_export::{
-    AcceptSlashCommandOrSavedPrompt, BlocklistAIHistoryModel, BlocklistAIInputModel,
+    AcceptSlashCommandOrSavedPrompt, AgentBackend, BlocklistAIHistoryModel, BlocklistAIInputModel,
     ConversationSelectionEvent, InputConfig, InputModePolicy, InputType, LLMId, PolicyConfigUpdate,
     SlashCommandId, SlashCommandMixer, TuiMcpAction, TuiMcpServerId, TuiUpArrowHistoryItemKind,
     VoiceInput, add_tui_history_test_models, blocklist_ai_history_model_with_queries,
@@ -51,7 +51,7 @@ use crate::inline_menu::{
 };
 use crate::input_mode_policy::AI_LOCKED_CONFIG;
 use crate::input_suggestions_mode::{TuiInputSuggestionsMode, TuiInputSuggestionsModeModel};
-use crate::model_menu::TuiModelMenuModel;
+use crate::model_menu::{TuiModelMenuModel, TuiModelMenuSelection};
 use crate::prompt_and_command_history_menu::TuiPromptAndCommandHistoryMenuModel;
 use crate::read_only_menu::TuiReadOnlyMenuKind;
 use crate::slash_commands::{TuiSlashCommandModel, TuiSlashCommandRow};
@@ -1346,6 +1346,8 @@ fn enter_and_escape_stop_listening_while_escape_cancels_transcribing() {
                 | TuiInputViewEvent::AcceptedSlashCommand(_)
                 | TuiInputViewEvent::AcceptedConversation(_)
                 | TuiInputViewEvent::AcceptedModel(_)
+                | TuiInputViewEvent::AcceptedBackend(_)
+                | TuiInputViewEvent::AcceptedAcpLaunch(_)
                 | TuiInputViewEvent::AcceptedMcp(_)
                 | TuiInputViewEvent::MoveFocusUp
                 | TuiInputViewEvent::AcceptedPromptAndCommandHistory { .. }
@@ -2037,7 +2039,8 @@ fn selected_slash_command_id(
 ) -> Option<SlashCommandId> {
     match menu_model.as_ref(ctx).selected_action()? {
         AcceptSlashCommandOrSavedPrompt::SlashCommand { id } => Some(id),
-        AcceptSlashCommandOrSavedPrompt::SavedPrompt { .. }
+        AcceptSlashCommandOrSavedPrompt::DynamicCommand(_)
+        | AcceptSlashCommandOrSavedPrompt::SavedPrompt { .. }
         | AcceptSlashCommandOrSavedPrompt::Skill { .. } => None,
     }
 }
@@ -2158,9 +2161,39 @@ fn model_menu_accept_emits_selected_id_and_stays_open_for_persistence() {
 
         app.update(|ctx| dispatch(&view, ctx, &[TuiInputAction::Submit]));
         app.read(|ctx| {
-            assert_eq!(accepted.borrow().as_slice(), &[id]);
+            assert_eq!(
+                accepted.borrow().as_slice(),
+                &[TuiModelMenuSelection::Hosted(id)]
+            );
             assert!(menu_model.as_ref(ctx).is_open(ctx));
         });
+    });
+}
+
+#[test]
+fn backend_menu_acceptance_emits_the_selected_backend() {
+    App::test((), |mut app| async move {
+        let (view, accepted) = app.update(|ctx| {
+            let view = build_view(ctx);
+            let accepted = Rc::new(RefCell::new(Vec::new()));
+            let accepted_for_subscription = accepted.clone();
+            ctx.subscribe_to_view(&view, move |_, event, _| {
+                if let TuiInputViewEvent::AcceptedBackend(backend) = event {
+                    accepted_for_subscription.borrow_mut().push(backend.clone());
+                }
+            });
+            (view, accepted)
+        });
+
+        app.update(|ctx| {
+            view.update(ctx, |view, ctx| {
+                view.route_inline_menu_acceptance(
+                    TuiInlineMenuAccepted::Backend(AgentBackend::WarpHosted),
+                    ctx,
+                );
+            });
+        });
+        assert_eq!(accepted.borrow().as_slice(), &[AgentBackend::WarpHosted]);
     });
 }
 
@@ -2224,6 +2257,8 @@ fn multiline_paste_emits_once_and_fallback_inserts_without_submitting() {
                 TuiInputViewEvent::AcceptedSlashCommand(_)
                 | TuiInputViewEvent::AcceptedConversation(_)
                 | TuiInputViewEvent::AcceptedModel(_)
+                | TuiInputViewEvent::AcceptedBackend(_)
+                | TuiInputViewEvent::AcceptedAcpLaunch(_)
                 | TuiInputViewEvent::AcceptedMcp(_)
                 | TuiInputViewEvent::AcceptedPromptAndCommandHistory { .. }
                 | TuiInputViewEvent::RequestShellCompletion
